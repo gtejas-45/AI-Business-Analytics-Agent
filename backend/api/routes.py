@@ -6,6 +6,8 @@ from uuid import uuid4
 import pandas as pd
 import numpy as np
 
+from fastapi.responses import FileResponse
+
 from fastapi import (
     APIRouter,
     UploadFile,
@@ -26,6 +28,7 @@ from backend.data_engine.eda import run_eda
 from backend.data_engine.kpi_engine import run_kpi_engine
 
 from backend.database.sql_engine import execute_read_only_query
+from backend.agents.workflow import run_business_workflow
 
 
 router = APIRouter(
@@ -52,6 +55,32 @@ class KPIRequest(BaseModel):
 class SQLRequest(BaseModel):
     query: str
 
+class AIAnalysisRequest(BaseModel):
+
+    question: str = Field(
+        min_length=3,
+        max_length=2000
+    )
+
+    enable_llm_agents: bool = False
+
+    semantic_mapping: dict[str, str] = Field(
+        default_factory=dict
+    )
+
+    target_column: str | None = None
+
+    task_type: str | None = None
+
+    feature_columns: list[str] | None = None
+
+    confirm_task: bool = False
+
+    metric_column: str | None = None
+
+    group_columns: list[str] | None = None
+
+    date_column: str | None = None
 
 def make_json_safe(value):
 
@@ -493,6 +522,51 @@ def get_eda(
             detail=f"EDA failed: {str(error)}"
         )
 
+@router.get("/datasets/{dataset_id}/eda/charts/{filename}")
+def get_eda_chart(
+    dataset_id: str,
+    filename: str,
+    db: Session = Depends(get_db)
+):
+
+    # Verify that the dataset exists.
+    get_dataset_record(dataset_id, db)
+
+    # Only allow a simple PNG filename.
+    if Path(filename).name != filename or not filename.lower().endswith(".png"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid chart filename."
+        )
+
+    # Locate the chart inside this dataset's EDA folder.
+    output_dir = (
+        PROJECT_ROOT
+        / "reports"
+        / "eda"
+        / dataset_id
+    ).resolve()
+
+    chart_path = (output_dir / filename).resolve()
+
+    # Prevent access outside the dataset's chart directory.
+    if chart_path.parent != output_dir:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid chart path."
+        )
+
+    if not chart_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="EDA chart not found. Run EDA first."
+        )
+
+    return FileResponse(
+        path=str(chart_path),
+        media_type="image/png",
+        filename=filename
+    )
 
 @router.post("/datasets/{dataset_id}/kpis")
 def get_kpis(
@@ -598,4 +672,251 @@ def run_sql_query(
         raise HTTPException(
             status_code=400,
             detail=f"SQL query failed: {str(error)}"
+        )
+
+
+# =====================================================
+# AI BUSINESS ANALYST ENDPOINT
+# =====================================================
+
+@router.post("/datasets/{dataset_id}/analyze")
+def analyze_dataset_with_ai(
+    dataset_id: str,
+    request: AIAnalysisRequest,
+    db: Session = Depends(get_db)
+):
+
+    # -----------------------------------------------
+    # STEP 1: VALIDATE QUESTION
+    # -----------------------------------------------
+
+    question = request.question.strip()
+
+    if not question:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a business question."
+        )
+
+    # -----------------------------------------------
+    # STEP 2: GET DATASET FROM DATABASE
+    # -----------------------------------------------
+
+    dataset = get_dataset_record(
+        dataset_id,
+        db
+    )
+
+    # Prefer the cleaned dataset when available.
+    df = load_dataset_from_record(
+        dataset,
+        use_cleaned=True
+    )
+
+    if df.empty:
+
+        raise HTTPException(
+            status_code=400,
+            detail="The selected dataset is empty."
+        )
+
+    # -----------------------------------------------
+    # STEP 3: VALIDATE OPTIONAL COLUMN INPUTS
+    # -----------------------------------------------
+
+    requested_columns = []
+
+    if request.metric_column:
+        requested_columns.append(request.metric_column)
+
+    if request.target_column:
+        requested_columns.append(request.target_column)
+
+    if request.date_column:
+        requested_columns.append(request.date_column)
+
+    if request.group_columns:
+        requested_columns.extend(request.group_columns)
+
+    if request.feature_columns:
+        requested_columns.extend(request.feature_columns)
+
+    invalid_columns = [
+        column
+        for column in requested_columns
+        if column not in df.columns
+    ]
+
+    if invalid_columns:
+
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "One or more selected columns do not exist.",
+                "invalid_columns": invalid_columns,
+                "available_columns": df.columns.tolist()
+            }
+        )
+
+    # -----------------------------------------------
+    # STEP 4: RUN EXISTING LANGGRAPH WORKFLOW
+    # -----------------------------------------------
+
+    try:
+
+        print("\n========== AI ANALYST API ==========")
+
+        print("Dataset:", dataset.filename)
+
+        print("Question:", question)
+
+        print("LLM enabled:", request.enable_llm_agents)
+
+        result = run_business_workflow(
+
+            question=question,
+
+            df=df.copy(deep=True),
+
+            thread_id=f"ai-analyst-{uuid4()}",
+
+            dataset_id=dataset_id,
+
+            target_column=request.target_column,
+
+            task_type=request.task_type,
+
+            feature_columns=request.feature_columns,
+
+            confirm_task=request.confirm_task,
+
+            metric_column=request.metric_column,
+
+            group_columns=request.group_columns,
+
+            date_column=request.date_column,
+
+            enable_llm_agents=request.enable_llm_agents,
+
+            semantic_mapping=request.semantic_mapping,
+
+            database_enabled=False
+
+        )
+
+        # -------------------------------------------
+        # STEP 5: PREPARE JSON-SAFE RESPONSE
+        # -------------------------------------------
+
+        safe_result = make_json_safe(result)
+
+        # -------------------------------------------
+        # STEP 6: SAVE ANALYSIS HISTORY
+        # -------------------------------------------
+
+        save_analysis_history(
+            db=db,
+            dataset_id=dataset_id,
+            analysis_type="ai_analysis",
+            result=safe_result
+        )
+
+        # -------------------------------------------
+        # STEP 7: RETURN COMPLETE RESULT
+        # -------------------------------------------
+
+        return {
+
+            "message": "AI analysis workflow completed.",
+
+            "dataset_id": dataset_id,
+
+            "dataset_name": dataset.filename,
+
+            "dataset_overview": {
+                "rows": int(df.shape[0]),
+                "columns": int(df.shape[1]),
+                "column_names": df.columns.tolist()
+            },
+
+            "question": question,
+
+            "status": safe_result.get(
+                "status",
+                "unknown"
+            ),
+
+            "answer": safe_result.get(
+                "final_answer",
+                "No final answer was generated."
+            ),
+
+            "selected_agents": safe_result.get(
+                "selected_agents",
+                []
+            ),
+
+            "executed_agents": safe_result.get(
+                "executed_agents",
+                []
+            ),
+
+            "skipped_agents": safe_result.get(
+                "skipped_agents",
+                []
+            ),
+
+            "errors": safe_result.get(
+                "errors",
+                []
+            ),
+
+            "agent_results": {
+
+                "data_analyst": safe_result.get(
+                    "data_analyst_result"
+                ),
+
+                "tool_calling": safe_result.get(
+                    "tool_calling_result"
+                ),
+
+                "sql": safe_result.get(
+                    "sql_result"
+                ),
+
+                "ml_prediction": safe_result.get(
+                    "ml_prediction_result"
+                ),
+
+                "root_cause": safe_result.get(
+                    "root_cause_result"
+                ),
+
+                "visualization": safe_result.get(
+                    "visualization_result"
+                ),
+
+                "decision_support": safe_result.get(
+                    "decision_support_result"
+                )
+
+            }
+
+        }
+
+    except HTTPException:
+
+        raise
+
+    except Exception as error:
+
+        db.rollback()
+
+        print("AI Analyst API failed:", error)
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"AI analysis failed: {str(error)}"
         )

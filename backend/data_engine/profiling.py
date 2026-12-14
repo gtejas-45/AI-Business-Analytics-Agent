@@ -5,28 +5,34 @@ import pandas as pd
 def profile_dataset(df):
 
     """
-    Analyze the structure and quality of a dataset.
+    Analyze the structure and quality of any valid dataset.
 
-    Input:
-        df - Pandas DataFrame from the loader file
-
-    Output:
-        Dictionary containing the profiling report.
+    Supports:
+    - Numerical columns
+    - Categorical columns
+    - Mixed data types
+    - Missing values
+    - Duplicate rows
+    - Datasets without numerical or categorical columns
     """
 
-    # Step 1: Validate the DataFrame
+    # Step 1: Validate DataFrame
 
     if not isinstance(df, pd.DataFrame):
         raise TypeError("Input must be a Pandas DataFrame.")
 
     if df.empty:
-        raise ValueError("The uploaded dataset is empty.")
+        raise ValueError(
+            "The uploaded dataset is empty or contains no columns."
+        )
+
+    if len(df.columns) == 0:
+        raise ValueError("The dataset does not contain any columns.")
 
     # Step 2: Basic dataset information
 
     total_rows = len(df)
     total_columns = len(df.columns)
-
     total_cells = total_rows * total_columns
 
     # Step 3: Missing value analysis
@@ -63,7 +69,7 @@ def profile_dataset(df):
 
         column_info = {
 
-            "column_name": column,
+            "column_name": str(column),
 
             "data_type": str(df[column].dtype),
 
@@ -72,7 +78,7 @@ def profile_dataset(df):
             "missing_count": int(df[column].isnull().sum()),
 
             "missing_percentage": round(
-                missing_percentage[column], 2
+                float(missing_percentage[column]), 2
             ),
 
             "unique_values": int(df[column].nunique()),
@@ -92,22 +98,38 @@ def profile_dataset(df):
         include="number"
     )
 
-    numerical_summary = numerical_columns.describe().round(2)
+    if len(numerical_columns.columns) > 0:
+
+        numerical_summary = (
+            numerical_columns.describe().round(2)
+        )
+
+    else:
+
+        numerical_summary = pd.DataFrame()
 
     # Step 9: Categorical column statistics
 
     categorical_columns = df.select_dtypes(
-        include=["object", "category", "bool"]
+        include=["object", "category", "bool", "string"]
     )
 
-    categorical_summary = categorical_columns.describe()
+    if len(categorical_columns.columns) > 0:
+
+        categorical_summary = categorical_columns.describe()
+
+    else:
+
+        categorical_summary = pd.DataFrame()
 
     # Step 10: Detect constant columns
 
     constant_columns = [
+
         column
         for column in df.columns
         if df[column].nunique(dropna=False) <= 1
+
     ]
 
     # Step 11: Memory usage
@@ -128,7 +150,9 @@ def profile_dataset(df):
 
             "total_cells": total_cells,
 
-            "memory_usage_mb": round(memory_usage_mb, 2)
+            "memory_usage_mb": round(
+                float(memory_usage_mb), 2
+            )
 
         },
 
@@ -165,7 +189,7 @@ def profile_dataset(df):
     return report
 
 
-# Run the profiling module directly
+# Run profiling module directly
 
 if __name__ == "__main__":
 
@@ -175,11 +199,7 @@ if __name__ == "__main__":
         r"D:\AI_Business_Analytics_Agent\datasets\superstore.csv"
     )
 
-    # Load dataset using Module 1
-
     df = load_dataset(file_path)
-
-    # Generate profiling report
 
     report = profile_dataset(df)
 

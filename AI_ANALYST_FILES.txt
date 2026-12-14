@@ -1,0 +1,3958 @@
+===== BACKEND ROUTES =====
+
+from pathlib import Path
+from io import BytesIO
+from uuid import uuid4
+
+import pandas as pd
+import numpy as np
+
+from fastapi.responses import FileResponse
+
+from fastapi import (
+    APIRouter,
+    UploadFile,
+    File,
+    HTTPException,
+    Depends
+)
+
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from backend.database.connection import get_db
+from backend.database.models import Dataset, AnalysisHistory
+
+from backend.data_engine.profiling import profile_dataset
+from backend.data_engine.cleaning import clean_dataset
+from backend.data_engine.eda import run_eda
+from backend.data_engine.kpi_engine import run_kpi_engine
+
+from backend.database.sql_engine import execute_read_only_query
+from backend.agents.workflow import run_business_workflow
+
+
+router = APIRouter(
+    prefix="/api",
+    tags=["Business Analytics"]
+)
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+UPLOAD_DIR = PROJECT_ROOT / "datasets" / "uploads"
+
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+MAX_FILE_SIZE = 20 * 1024 * 1024
+
+
+class KPIRequest(BaseModel):
+    semantic_mapping: dict[str, str] = Field(
+        default_factory=dict
+    )
+
+
+class SQLRequest(BaseModel):
+    query: str
+
+class AIAnalysisRequest(BaseModel):
+
+    question: str = Field(
+        min_length=3,
+        max_length=2000
+    )
+
+    enable_llm_agents: bool = False
+
+    semantic_mapping: dict[str, str] = Field(
+        default_factory=dict
+    )
+
+    target_column: str | None = None
+
+    task_type: str | None = None
+
+    feature_columns: list[str] | None = None
+
+    confirm_task: bool = False
+
+    metric_column: str | None = None
+
+    group_columns: list[str] | None = None
+
+    date_column: str | None = None
+
+def make_json_safe(value):
+
+    if isinstance(value, pd.DataFrame):
+        return value.to_dict(orient="records")
+
+    if isinstance(value, pd.Series):
+        return value.to_dict()
+
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
+
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+
+    if isinstance(value, dict):
+        return {
+            str(key): make_json_safe(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, (list, tuple)):
+        return [
+            make_json_safe(item)
+            for item in value
+        ]
+
+    if isinstance(value, np.generic):
+        return make_json_safe(value.item())
+
+    if value is None or value is pd.NA or value is pd.NaT:
+        return None
+
+    if isinstance(value, float) and not np.isfinite(value):
+        return None
+
+    return value
+
+
+def read_uploaded_dataset(filename, content):
+
+    extension = Path(filename).suffix.lower()
+
+    if extension == ".csv":
+
+        for encoding in [
+            "utf-8",
+            "utf-8-sig",
+            "cp1252",
+            "latin1"
+        ]:
+
+            try:
+
+                return pd.read_csv(
+                    BytesIO(content),
+                    encoding=encoding
+                )
+
+            except UnicodeDecodeError:
+                continue
+
+        raise ValueError("Unable to decode CSV file.")
+
+    elif extension in [".xlsx", ".xls"]:
+
+        return pd.read_excel(
+            BytesIO(content)
+        )
+
+    else:
+
+        raise ValueError(
+            "Only CSV, XLSX and XLS files are supported."
+        )
+
+
+def get_dataset_record(dataset_id, db):
+
+    dataset = db.query(Dataset).filter(
+        Dataset.id == dataset_id
+    ).first()
+
+    if dataset is None:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset not found."
+        )
+
+    return dataset
+
+
+
+def load_dataset_from_record(dataset, use_cleaned=False):
+
+    if use_cleaned and dataset.cleaned_file_path:
+
+        file_path = Path(dataset.cleaned_file_path)
+
+    else:
+
+        file_path = Path(dataset.file_path)
+
+    if not file_path.exists():
+
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset file not found on disk."
+        )
+
+    if file_path.suffix.lower() == ".csv":
+
+        encodings = [
+            "utf-8",
+            "utf-8-sig",
+            "cp1252",
+            "latin1"
+        ]
+
+        for encoding in encodings:
+
+            try:
+
+                df = pd.read_csv(
+                    file_path,
+                    encoding=encoding
+                )
+
+                print(
+                    f"Dataset loaded successfully using {encoding}"
+                )
+
+                return df
+
+            except UnicodeDecodeError:
+
+                continue
+
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to decode CSV file."
+
+        )
+
+    elif file_path.suffix.lower() in [".xlsx", ".xls"]:
+
+        return pd.read_excel(file_path)
+
+    raise HTTPException(
+        status_code=400,
+        detail="Unsupported stored file format."
+    )
+
+
+def save_analysis_history(
+    db,
+    dataset_id,
+    analysis_type,
+    result
+):
+
+    safe_result = make_json_safe(result)
+
+    history = AnalysisHistory(
+        dataset_id=dataset_id,
+        analysis_type=analysis_type,
+        result=safe_result
+    )
+
+    db.add(history)
+
+    db.commit()
+
+    return safe_result
+
+
+@router.post("/upload")
+async def upload_dataset(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db)
+):
+
+    if not file.filename:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Filename is missing."
+        )
+
+    content = await file.read(MAX_FILE_SIZE + 1)
+
+    if not content:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded file is empty."
+        )
+
+    if len(content) > MAX_FILE_SIZE:
+
+        raise HTTPException(
+            status_code=413,
+            detail="File size exceeds 20 MB."
+        )
+
+    try:
+
+        filename = Path(file.filename).name
+
+        df = read_uploaded_dataset(
+            filename,
+            content
+        )
+
+        if df.empty:
+
+            raise ValueError("Dataset is empty.")
+
+        if len(df.columns) == 0:
+
+            raise ValueError("Dataset has no columns.")
+
+        if not df.columns.is_unique:
+
+            raise ValueError("Duplicate column names found.")
+
+        dataset_id = str(uuid4())
+
+        extension = Path(filename).suffix.lower()
+
+        stored_path = UPLOAD_DIR / (
+            dataset_id + extension
+        )
+
+        stored_path.write_bytes(content)
+
+        dataset = Dataset(
+            id=dataset_id,
+            filename=filename,
+            file_path=str(stored_path),
+            row_count=len(df),
+            column_count=len(df.columns)
+        )
+
+        db.add(dataset)
+
+        db.commit()
+
+        db.refresh(dataset)
+
+        return {
+            "message": "Dataset uploaded and saved successfully.",
+            "dataset_id": dataset.id,
+            "filename": dataset.filename,
+            "rows": dataset.row_count,
+            "columns": dataset.column_count,
+            "column_names": df.columns.tolist()
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+
+        db.rollback()
+
+        raise HTTPException(
+            status_code=400,
+            detail=f"Upload failed: {str(error)}"
+        )
+
+
+@router.get("/datasets")
+def list_datasets(
+    db: Session = Depends(get_db)
+):
+
+    datasets = db.query(Dataset).order_by(
+        Dataset.created_at.desc()
+    ).all()
+
+    return {
+        "datasets": [
+            {
+                "dataset_id": item.id,
+                "filename": item.filename,
+                "rows": item.row_count,
+                "columns": item.column_count,
+                "created_at": item.created_at.isoformat()
+            }
+            for item in datasets
+        ]
+    }
+
+
+@router.get("/datasets/{dataset_id}/profile")
+def get_profile(
+    dataset_id: str,
+    db: Session = Depends(get_db)
+):
+
+    dataset = get_dataset_record(dataset_id, db)
+
+    df = load_dataset_from_record(dataset)
+
+    try:
+
+        report = profile_dataset(df)
+
+        safe_report = save_analysis_history(
+            db,
+            dataset_id,
+            "profile",
+            report
+        )
+
+        return {
+            "dataset_id": dataset_id,
+            "profile_report": safe_report
+        }
+
+    except Exception as error:
+
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Profiling failed: {str(error)}"
+        )
+
+
+@router.post("/datasets/{dataset_id}/clean")
+def clean_uploaded_dataset(
+    dataset_id: str,
+    db: Session = Depends(get_db)
+):
+
+    dataset = get_dataset_record(dataset_id, db)
+
+    df = load_dataset_from_record(dataset)
+
+    try:
+
+        cleaned_df, cleaning_report = clean_dataset(
+            df.copy(deep=True)
+        )
+
+        cleaned_path = UPLOAD_DIR / (
+            dataset_id + "_cleaned.csv"
+        )
+
+        cleaned_df.to_csv(
+            cleaned_path,
+            index=False,
+            encoding="utf-8-sig"
+        )
+
+        dataset.cleaned_file_path = str(cleaned_path)
+
+        db.commit()
+
+        result = {
+            "cleaning_report": cleaning_report,
+            "remaining_missing_values": cleaned_df.isnull().sum(),
+            "cleaned_rows": len(cleaned_df),
+            "cleaned_columns": len(cleaned_df.columns)
+        }
+
+        safe_result = save_analysis_history(
+            db,
+            dataset_id,
+            "cleaning",
+            result
+        )
+
+        return {
+            "message": "Dataset cleaned and saved successfully.",
+            "dataset_id": dataset_id,
+            "result": safe_result
+        }
+
+    except Exception as error:
+
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Cleaning failed: {str(error)}"
+        )
+
+
+@router.get("/datasets/{dataset_id}/eda")
+def get_eda(
+    dataset_id: str,
+    db: Session = Depends(get_db)
+):
+
+    dataset = get_dataset_record(dataset_id, db)
+
+    df = load_dataset_from_record(
+        dataset,
+        use_cleaned=True
+    )
+
+    try:
+
+        output_dir = (
+            PROJECT_ROOT
+            / "reports"
+            / "eda"
+            / dataset_id
+        )
+
+        report = run_eda(
+            df.copy(deep=True),
+            output_dir=output_dir
+        )
+
+        safe_report = save_analysis_history(
+            db,
+            dataset_id,
+            "eda",
+            report
+        )
+
+        return {
+            "message": "EDA completed successfully.",
+            "dataset_id": dataset_id,
+            "eda_report": safe_report
+        }
+
+    except Exception as error:
+
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"EDA failed: {str(error)}"
+        )
+
+@router.get("/datasets/{dataset_id}/eda/charts/{filename}")
+def get_eda_chart(
+    dataset_id: str,
+    filename: str,
+    db: Session = Depends(get_db)
+):
+
+    # Verify that the dataset exists.
+    get_dataset_record(dataset_id, db)
+
+    # Only allow a simple PNG filename.
+    if Path(filename).name != filename or not filename.lower().endswith(".png"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid chart filename."
+        )
+
+    # Locate the chart inside this dataset's EDA folder.
+    output_dir = (
+        PROJECT_ROOT
+        / "reports"
+        / "eda"
+        / dataset_id
+    ).resolve()
+
+    chart_path = (output_dir / filename).resolve()
+
+    # Prevent access outside the dataset's chart directory.
+    if chart_path.parent != output_dir:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid chart path."
+        )
+
+    if not chart_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="EDA chart not found. Run EDA first."
+        )
+
+    return FileResponse(
+        path=str(chart_path),
+        media_type="image/png",
+        filename=filename
+    )
+
+@router.post("/datasets/{dataset_id}/kpis")
+def get_kpis(
+    dataset_id: str,
+    request: KPIRequest,
+    db: Session = Depends(get_db)
+):
+
+    dataset = get_dataset_record(dataset_id, db)
+
+    df = load_dataset_from_record(
+        dataset,
+        use_cleaned=True
+    )
+
+    try:
+
+        report = run_kpi_engine(
+            df.copy(deep=True),
+            semantic_mapping=request.semantic_mapping
+        )
+
+        safe_report = save_analysis_history(
+            db,
+            dataset_id,
+            "kpis",
+            report
+        )
+
+        return {
+            "message": "KPI calculation completed.",
+            "dataset_id": dataset_id,
+            "kpi_report": safe_report
+        }
+
+    except Exception as error:
+
+        db.rollback()
+
+        raise HTTPException(
+            status_code=400,
+            detail=f"KPI calculation failed: {str(error)}"
+        )
+
+
+@router.get("/datasets/{dataset_id}/history")
+def get_analysis_history(
+    dataset_id: str,
+    db: Session = Depends(get_db)
+):
+
+    get_dataset_record(dataset_id, db)
+
+    history = db.query(AnalysisHistory).filter(
+        AnalysisHistory.dataset_id == dataset_id
+    ).order_by(
+        AnalysisHistory.created_at.desc()
+    ).all()
+
+    return {
+        "dataset_id": dataset_id,
+        "history": [
+            {
+                "id": item.id,
+                "analysis_type": item.analysis_type,
+                "result": item.result,
+                "created_at": item.created_at.isoformat()
+            }
+            for item in history
+        ]
+    }
+
+
+@router.post("/sql/query")
+def run_sql_query(
+    request: SQLRequest,
+    db: Session = Depends(get_db)
+):
+
+    try:
+
+        result = execute_read_only_query(
+            request.query,
+            db
+        )
+
+        return {
+            "message": "Read-only query executed successfully.",
+            "rows": result
+        }
+
+    except ValueError as error:
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+    except Exception as error:
+
+        db.rollback()
+
+        raise HTTPException(
+            status_code=400,
+            detail=f"SQL query failed: {str(error)}"
+        )
+
+
+# =====================================================
+# AI BUSINESS ANALYST ENDPOINT
+# =====================================================
+
+@router.post("/datasets/{dataset_id}/analyze")
+def analyze_dataset_with_ai(
+    dataset_id: str,
+    request: AIAnalysisRequest,
+    db: Session = Depends(get_db)
+):
+
+    # -----------------------------------------------
+    # STEP 1: VALIDATE QUESTION
+    # -----------------------------------------------
+
+    question = request.question.strip()
+
+    if not question:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a business question."
+        )
+
+    # -----------------------------------------------
+    # STEP 2: GET DATASET FROM DATABASE
+    # -----------------------------------------------
+
+    dataset = get_dataset_record(
+        dataset_id,
+        db
+    )
+
+    # Prefer the cleaned dataset when available.
+    df = load_dataset_from_record(
+        dataset,
+        use_cleaned=True
+    )
+
+    if df.empty:
+
+        raise HTTPException(
+            status_code=400,
+            detail="The selected dataset is empty."
+        )
+
+    # -----------------------------------------------
+    # STEP 3: VALIDATE OPTIONAL COLUMN INPUTS
+    # -----------------------------------------------
+
+    requested_columns = []
+
+    if request.metric_column:
+        requested_columns.append(request.metric_column)
+
+    if request.target_column:
+        requested_columns.append(request.target_column)
+
+    if request.date_column:
+        requested_columns.append(request.date_column)
+
+    if request.group_columns:
+        requested_columns.extend(request.group_columns)
+
+    if request.feature_columns:
+        requested_columns.extend(request.feature_columns)
+
+    invalid_columns = [
+        column
+        for column in requested_columns
+        if column not in df.columns
+    ]
+
+    if invalid_columns:
+
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "One or more selected columns do not exist.",
+                "invalid_columns": invalid_columns,
+                "available_columns": df.columns.tolist()
+            }
+        )
+
+    # -----------------------------------------------
+    # STEP 4: RUN EXISTING LANGGRAPH WORKFLOW
+    # -----------------------------------------------
+
+    try:
+
+        print("\n========== AI ANALYST API ==========")
+
+        print("Dataset:", dataset.filename)
+
+        print("Question:", question)
+
+        print("LLM enabled:", request.enable_llm_agents)
+
+        result = run_business_workflow(
+
+            question=question,
+
+            df=df.copy(deep=True),
+
+            thread_id=f"ai-analyst-{uuid4()}",
+
+            dataset_id=dataset_id,
+
+            target_column=request.target_column,
+
+            task_type=request.task_type,
+
+            feature_columns=request.feature_columns,
+
+            confirm_task=request.confirm_task,
+
+            metric_column=request.metric_column,
+
+            group_columns=request.group_columns,
+
+            date_column=request.date_column,
+
+            enable_llm_agents=request.enable_llm_agents,
+
+            semantic_mapping=request.semantic_mapping,
+
+            database_enabled=False
+
+        )
+
+        # -------------------------------------------
+        # STEP 5: PREPARE JSON-SAFE RESPONSE
+        # -------------------------------------------
+
+        safe_result = make_json_safe(result)
+
+        # -------------------------------------------
+        # STEP 6: SAVE ANALYSIS HISTORY
+        # -------------------------------------------
+
+        save_analysis_history(
+            db=db,
+            dataset_id=dataset_id,
+            analysis_type="ai_analysis",
+            result=safe_result
+        )
+
+        # -------------------------------------------
+        # STEP 7: RETURN COMPLETE RESULT
+        # -------------------------------------------
+
+        return {
+
+            "message": "AI analysis workflow completed.",
+
+            "dataset_id": dataset_id,
+
+            "dataset_name": dataset.filename,
+
+            "dataset_overview": {
+                "rows": int(df.shape[0]),
+                "columns": int(df.shape[1]),
+                "column_names": df.columns.tolist()
+            },
+
+            "question": question,
+
+            "status": safe_result.get(
+                "status",
+                "unknown"
+            ),
+
+            "answer": safe_result.get(
+                "final_answer",
+                "No final answer was generated."
+            ),
+
+            "selected_agents": safe_result.get(
+                "selected_agents",
+                []
+            ),
+
+            "executed_agents": safe_result.get(
+                "executed_agents",
+                []
+            ),
+
+            "skipped_agents": safe_result.get(
+                "skipped_agents",
+                []
+            ),
+
+            "errors": safe_result.get(
+                "errors",
+                []
+            ),
+
+            "agent_results": {
+
+                "data_analyst": safe_result.get(
+                    "data_analyst_result"
+                ),
+
+                "tool_calling": safe_result.get(
+                    "tool_calling_result"
+                ),
+
+                "sql": safe_result.get(
+                    "sql_result"
+                ),
+
+                "ml_prediction": safe_result.get(
+                    "ml_prediction_result"
+                ),
+
+                "root_cause": safe_result.get(
+                    "root_cause_result"
+                ),
+
+                "visualization": safe_result.get(
+                    "visualization_result"
+                ),
+
+                "decision_support": safe_result.get(
+                    "decision_support_result"
+                )
+
+            }
+
+        }
+
+    except HTTPException:
+
+        raise
+
+    except Exception as error:
+
+        db.rollback()
+
+        print("AI Analyst API failed:", error)
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"AI analysis failed: {str(error)}"
+        )
+
+===== RESPONSE FORMATTER =====
+
+def format_business_response(state):
+
+    question = state.get("question", "")
+
+    executed = state.get("executed_agents", [])
+
+    errors = state.get("errors", [])
+
+    sections = []
+
+    sections.append("# AI Business Analyst Report")
+    sections.append("")
+    sections.append(f"**Question:** {question}")
+    sections.append("")
+
+    sections.append("## 1. Agent Execution Summary")
+    sections.append("")
+
+    if executed:
+
+        for agent in executed:
+            sections.append(f"- {agent.replace('_', ' ').title()}")
+
+    else:
+
+        sections.append("No specialist agents completed.")
+
+    sections.append("")
+
+    # ---------------------------------------------
+    # Data Analyst
+    # ---------------------------------------------
+
+    analyst = state.get("data_analyst_result")
+
+    if analyst:
+
+        sections.append("## 2. Data Analyst Results")
+        sections.append("")
+
+        sections.append(
+            "Data analysis was executed. "
+            "See the structured result for profiling, EDA, and KPIs."
+        )
+
+        sections.append("")
+
+    # ---------------------------------------------
+    # Tool Calling
+    # ---------------------------------------------
+
+    tool_result = state.get("tool_calling_result")
+
+    if tool_result:
+
+        sections.append("## 3. Tool Calling Results")
+        sections.append("")
+
+        answer = tool_result.get("answer")
+
+        if answer is not None:
+            sections.append(str(answer))
+        else:
+            sections.append(str(tool_result))
+
+        sections.append("")
+
+    # ---------------------------------------------
+    # SQL
+    # ---------------------------------------------
+
+    sql_result = state.get("sql_result")
+
+    if sql_result:
+
+        sections.append("## 4. SQL Agent Results")
+        sections.append("")
+
+        sections.append(str(sql_result))
+        sections.append("")
+
+    # ---------------------------------------------
+    # ML Prediction
+    # ---------------------------------------------
+
+    ml_result = state.get("ml_prediction_result")
+
+    if ml_result:
+
+        sections.append("## 5. ML Prediction Results")
+        sections.append("")
+
+        sections.append(str(ml_result))
+        sections.append("")
+
+    # ---------------------------------------------
+    # Root Cause
+    # ---------------------------------------------
+
+    root_result = state.get("root_cause_result")
+
+    if root_result:
+
+        sections.append("## 6. Root Cause Analysis")
+        sections.append("")
+
+        for observation in root_result.get(
+            "observations", []
+        ):
+
+            sections.append(f"- {observation}")
+
+        if root_result.get("llm_explanation"):
+
+            sections.append("")
+            sections.append(
+                root_result["llm_explanation"]
+            )
+
+        sections.append("")
+
+    # ---------------------------------------------
+    # Visualization
+    # ---------------------------------------------
+
+    visualization = state.get("visualization_result")
+
+    if visualization:
+
+        sections.append("## 7. Generated Visualizations")
+        sections.append("")
+
+        sections.append(
+            f"Total charts: {visualization.get('total_charts', 0)}"
+        )
+
+        for chart in visualization.get("charts", []):
+
+            sections.append(
+                f"- {chart['chart_name']}: {chart['file_path']}"
+            )
+
+        sections.append("")
+
+    # ---------------------------------------------
+    # Decision Support
+    # ---------------------------------------------
+
+    decision = state.get("decision_support_result")
+
+    if decision:
+
+        sections.append("## 8. Business Recommendations")
+        sections.append("")
+
+        for item in decision.get("recommendations", []):
+
+            sections.append(
+                f"- **{item.get('priority', 'Unspecified')}**: "
+                f"{item.get('action', '')}"
+            )
+
+        sections.append("")
+        sections.append("## 9. Business Risks")
+        sections.append("")
+
+        for item in decision.get("risks", []):
+
+            sections.append(
+                f"- {item.get('risk', '')}"
+            )
+
+        if decision.get("llm_explanation"):
+
+            sections.append("")
+            sections.append("## Additional AI Explanation")
+            sections.append("")
+            sections.append(
+                str(decision["llm_explanation"])
+            )
+
+    # ---------------------------------------------
+    # Errors and limitations
+    # ---------------------------------------------
+
+    if errors:
+
+        sections.append("")
+        sections.append("## Agent Execution Errors")
+        sections.append("")
+
+        for error in errors:
+
+            sections.append(
+                f"- {error['agent']}: {error['error']}"
+            )
+
+    if executed and errors:
+        status = "partial"
+    elif executed:
+        status = "success"
+    else:
+        status = "failed"
+
+    return {
+        "status": status,
+        "question": question,
+        "final_answer": "\n".join(sections),
+        "executed_agents": executed,
+        "errors": errors
+    }
+
+===== AGENT RUNNER =====
+
+import pandas as pd
+
+from backend.agents.data_analyst_agent import (
+    run_data_analyst_agent
+)
+
+from backend.agents.tool_calling import (
+    ask_with_tools
+)
+
+from backend.agents.sql_agent import (
+    run_sql_agent
+)
+
+from backend.agents.ml_prediction_agent import (
+    run_ml_prediction_agent
+)
+
+from backend.agents.root_cause_agent import (
+    run_root_cause_agent
+)
+
+from backend.agents.visualization_agent import (
+    run_visualization_agent
+)
+
+
+def record_execution(state, agent_name):
+
+    executed = list(state.get("executed_agents", []))
+
+    if agent_name not in executed:
+        executed.append(agent_name)
+
+    return executed
+
+
+def record_error(state, agent_name, error):
+
+    errors = list(state.get("errors", []))
+
+    errors.append({
+        "agent": agent_name,
+        "error": str(error)
+    })
+
+    return errors
+
+
+def run_specialist_agents(state, runtime):
+
+    print("\n========== SPECIALIST AGENT EXECUTION ==========")
+
+    question = state["question"]
+
+    context = runtime.context
+
+    df = context.get("dataset")
+
+    enable_llm = context.get(
+        "enable_llm_agents",
+        False
+    )
+
+    semantic_mapping = context.get(
+        "semantic_mapping"
+    )
+
+    selected = state.get("selected_agents", [])
+
+    result = {}
+
+    executed = list(state.get("executed_agents", []))
+    errors = list(state.get("errors", []))
+
+    if df is not None and not isinstance(df, pd.DataFrame):
+
+        raise TypeError("Dataset must be a pandas DataFrame.")
+
+    # ------------------------------------------------
+    # 1. DATA ANALYST AGENT
+    # ------------------------------------------------
+
+    if "data_analyst" in selected:
+
+        if df is None:
+
+            errors.append({
+                "agent": "data_analyst",
+                "error": "No dataset provided."
+            })
+
+        else:
+
+            try:
+
+                print("\nRunning Data Analyst Agent...")
+                
+                analyst_result = run_data_analyst_agent(
+                question=question,
+                df=df,
+                use_gemini=enable_llm,
+                semantic_mapping=semantic_mapping
+                )
+
+               
+
+                result["data_analyst_result"] = analyst_result
+
+                executed.append("data_analyst")
+
+            except Exception as error:
+
+                errors.append({
+                    "agent": "data_analyst",
+                    "error": str(error)
+                })
+
+    # ------------------------------------------------
+    # 2. TOOL CALLING AGENT
+    # ------------------------------------------------
+
+    if "tool_calling" in selected:
+
+        if df is None:
+
+            errors.append({
+                "agent": "tool_calling",
+                "error": "No dataset provided."
+            })
+
+        elif not enable_llm:
+
+            print("Tool Calling Agent skipped: LLM disabled.")
+
+        else:
+
+            try:
+
+                print("\nRunning Tool Calling Agent...")
+
+                tool_result = ask_with_tools(
+                    question=question,
+                    df=df
+                )
+
+                result["tool_calling_result"] = tool_result
+
+                executed.append("tool_calling")
+
+            except Exception as error:
+
+                errors.append({
+                    "agent": "tool_calling",
+                    "error": str(error)
+                })
+
+    # ------------------------------------------------
+    # 3. SQL AGENT
+    # ------------------------------------------------
+
+    if "sql" in selected:
+
+        if not enable_llm:
+
+            print("SQL Agent skipped: LLM disabled.")
+
+        else:
+
+            try:
+
+                print("\nRunning SQL Agent...")
+
+                sql_result = run_sql_agent(
+                    question=question
+                )
+
+                result["sql_result"] = sql_result
+
+                executed.append("sql")
+
+            except Exception as error:
+
+                errors.append({
+                    "agent": "sql",
+                    "error": str(error)
+                })
+
+    # ------------------------------------------------
+    # 4. ML PREDICTION AGENT
+    # ------------------------------------------------
+
+    if "ml_prediction" in selected:
+
+        if df is None:
+
+            errors.append({
+                "agent": "ml_prediction",
+                "error": "No dataset provided."
+            })
+
+        else:
+
+            target_column = state.get("target_column")
+
+            if not target_column:
+
+                result["ml_prediction_result"] = {
+                    "status": "input_required",
+                    "message": (
+                        "Please provide the target column "
+                        "for prediction."
+                    )
+                }
+
+            else:
+
+                try:
+
+                    print("\nRunning ML Prediction Agent...")
+
+                    prediction_result = run_ml_prediction_agent(
+                        df=df,
+                        dataset_id=state.get(
+                            "dataset_id",
+                            "workflow-dataset"
+                        ),
+                        target_column=target_column,
+                        task_type=state.get("task_type"),
+                        feature_columns=state.get(
+                            "feature_columns"
+                        ),
+                        confirm_task=state.get(
+                            "confirm_task",
+                            False
+                        )
+                    )
+
+                    result["ml_prediction_result"] = prediction_result
+
+                    executed.append("ml_prediction")
+
+                except Exception as error:
+
+                    errors.append({
+                        "agent": "ml_prediction",
+                        "error": str(error)
+                    })
+
+    # ------------------------------------------------
+    # 5. ROOT CAUSE AGENT
+    # ------------------------------------------------
+
+    if "root_cause" in selected:
+
+        if df is None:
+
+            errors.append({
+                "agent": "root_cause",
+                "error": "No dataset provided."
+            })
+
+        else:
+
+            metric_column = state.get("metric_column")
+
+            if not metric_column:
+
+                result["root_cause_result"] = {
+                    "status": "input_required",
+                    "message": (
+                        "Please provide a numeric metric column "
+                        "for root cause analysis."
+                    )
+                }
+
+            else:
+
+                try:
+
+                    print("\nRunning Root Cause Agent...")
+
+                    root_result = run_root_cause_agent(
+                        question=question,
+                        df=df,
+                        metric_column=metric_column,
+                        group_columns=state.get(
+                            "group_columns"
+                        ),
+                        date_column=state.get("date_column"),
+                        use_llm=enable_llm
+                    )
+
+                    result["root_cause_result"] = root_result
+
+                    executed.append("root_cause")
+
+                except Exception as error:
+
+                    errors.append({
+                        "agent": "root_cause",
+                        "error": str(error)
+                    })
+
+    # ------------------------------------------------
+    # 6. VISUALIZATION AGENT
+    # ------------------------------------------------
+
+    if "visualization" in selected:
+
+        if df is None:
+
+            errors.append({
+                "agent": "visualization",
+                "error": "No dataset provided."
+            })
+
+        else:
+
+            try:
+
+                print("\nRunning Visualization Agent...")
+
+                visualization_result = run_visualization_agent(
+                    df=df,
+                    output_dir="outputs/workflow_charts",
+                    question=question
+                )
+
+                result["visualization_result"] = (
+                    visualization_result
+                )
+
+                executed.append("visualization")
+
+            except Exception as error:
+
+                errors.append({
+                    "agent": "visualization",
+                    "error": str(error)
+                })
+
+    # Remove duplicates.
+    executed = list(dict.fromkeys(executed))
+
+    return {
+        **result,
+        "executed_agents": executed,
+        "errors": errors
+    }
+
+===== STATE =====
+
+from typing import TypedDict, Any
+
+
+class BusinessState(TypedDict, total=False):
+
+    # User input
+    question: str
+
+    # Dataset identification
+    dataset_id: str
+
+    # Supervisor routing
+    selected_agents: list
+    route: str
+
+    # Specialist agent results
+    data_analyst_result: Any
+    tool_calling_result: Any
+    sql_result: Any
+    ml_prediction_result: Any
+    root_cause_result: Any
+    visualization_result: Any
+    decision_support_result: Any
+
+    # ML settings
+    target_column: str
+    task_type: str
+    feature_columns: list
+    confirm_task: bool
+
+    # Root cause settings
+    metric_column: str
+    group_columns: list
+    date_column: str
+
+    # Execution tracking
+    executed_agents: list
+    skipped_agents: list
+    errors: list
+
+    # Final output
+    final_answer: str
+    status: str
+
+
+class BusinessContext(TypedDict, total=False):
+
+    # DataFrame remains outside checkpointed state.
+    dataset: Any
+
+    # Optional database query configuration.
+    database_enabled: bool
+
+    # LLM quota control.
+    enable_llm_agents: bool
+
+    # Optional semantic column mapping.
+    semantic_mapping: dict
+
+===== WORKFLOW =====
+
+from langgraph.graph import StateGraph, START, END
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.runtime import Runtime
+
+from backend.agents.state import (
+    BusinessState,
+    BusinessContext
+)
+
+from backend.agents.supervisor import (
+    supervisor_node
+)
+
+from backend.agents.agent_runner import (
+    run_specialist_agents
+)
+
+from backend.agents.decision_support_agent import (
+    run_decision_support_agent
+)
+
+from backend.agents.response_formatter import (
+    format_business_response
+)
+
+
+# =====================================================
+# NODE 1: SPECIALIST AGENT EXECUTION
+# =====================================================
+
+def specialist_node(
+    state: BusinessState,
+    runtime: Runtime[BusinessContext]
+):
+
+    print("\n========== SPECIALIST NODE ==========")
+
+    return run_specialist_agents(
+        state,
+        runtime
+    )
+
+
+# =====================================================
+# NODE 2: DECISION SUPPORT
+# =====================================================
+
+def decision_support_node(
+    state: BusinessState,
+    runtime: Runtime[BusinessContext]
+):
+
+    print("\n========== DECISION SUPPORT NODE ==========")
+
+    selected = state.get("selected_agents", [])
+
+    context = runtime.context
+
+    enable_llm = context.get(
+        "enable_llm_agents",
+        False
+    )
+
+    should_run = (
+        "decision_support" in selected
+        or any(
+            state.get(key)
+            for key in [
+                "root_cause_result",
+                "ml_prediction_result"
+            ]
+        )
+    )
+
+    if not should_run:
+
+        return {
+            "decision_support_result": None
+        }
+
+    try:
+
+        result = run_decision_support_agent(
+            question=state["question"],
+
+            analyst_result=state.get(
+                "data_analyst_result"
+            ),
+
+            root_cause_result=state.get(
+                "root_cause_result"
+            ),
+
+            prediction_result=state.get(
+                "ml_prediction_result"
+            ),
+
+            visualization_result=state.get(
+                "visualization_result"
+            ),
+
+            use_llm=enable_llm
+        )
+
+        return {
+            "decision_support_result": result
+        }
+
+    except Exception as error:
+
+        errors = list(state.get("errors", []))
+
+        errors.append({
+            "agent": "decision_support",
+            "error": str(error)
+        })
+
+        return {
+            "errors": errors,
+            "decision_support_result": None
+        }
+
+
+# =====================================================
+# NODE 3: FINAL RESPONSE FORMATTER
+# =====================================================
+
+def response_node(state: BusinessState):
+
+    print("\n========== RESPONSE FORMATTER ==========")
+
+    result = format_business_response(state)
+
+    return {
+        "final_answer": result["final_answer"],
+        "status": result["status"]
+    }
+
+
+# =====================================================
+# BUILD LANGGRAPH
+# =====================================================
+
+def build_business_graph():
+
+    builder = StateGraph(
+        BusinessState,
+        context_schema=BusinessContext
+    )
+
+    builder.add_node(
+        "supervisor",
+        supervisor_node
+    )
+
+    builder.add_node(
+        "specialists",
+        specialist_node
+    )
+
+    builder.add_node(
+        "decision_support",
+        decision_support_node
+    )
+
+    builder.add_node(
+        "response",
+        response_node
+    )
+
+    builder.add_edge(
+        START,
+        "supervisor"
+    )
+
+    builder.add_edge(
+        "supervisor",
+        "specialists"
+    )
+
+    builder.add_edge(
+        "specialists",
+        "decision_support"
+    )
+
+    builder.add_edge(
+        "decision_support",
+        "response"
+    )
+
+    builder.add_edge(
+        "response",
+        END
+    )
+
+    memory = InMemorySaver()
+
+    return builder.compile(
+        checkpointer=memory
+    )
+
+
+# =====================================================
+# CREATE GRAPH
+# =====================================================
+
+business_graph = build_business_graph()
+
+
+# =====================================================
+# EXECUTE WORKFLOW
+# =====================================================
+
+def run_business_workflow(
+    question: str,
+    df=None,
+    thread_id="business-session-1",
+    dataset_id="workflow-dataset",
+    target_column=None,
+    task_type=None,
+    feature_columns=None,
+    confirm_task=False,
+    metric_column=None,
+    group_columns=None,
+    date_column=None,
+    enable_llm_agents=False,
+    semantic_mapping=None,
+    database_enabled=False
+):
+
+    if not isinstance(question, str) or not question.strip():
+
+        raise ValueError(
+            "Question cannot be empty."
+        )
+
+    initial_state = {
+
+        "question": question,
+
+        "dataset_id": dataset_id,
+
+        "target_column": target_column,
+
+        "task_type": task_type,
+
+        "feature_columns": feature_columns,
+
+        "confirm_task": confirm_task,
+
+        "metric_column": metric_column,
+
+        "group_columns": group_columns,
+
+        "date_column": date_column,
+
+        "selected_agents": [],
+
+        "executed_agents": [],
+
+        "errors": [],
+
+        "final_answer": "",
+
+        "status": "running"
+
+    }
+
+    context = {
+
+        "dataset": df,
+
+        "enable_llm_agents": enable_llm_agents,
+
+        "semantic_mapping": semantic_mapping,
+
+        "database_enabled": database_enabled
+
+    }
+
+    config = {
+
+        "configurable": {
+
+            "thread_id": thread_id
+
+        }
+
+    }
+
+    result = business_graph.invoke(
+
+        initial_state,
+
+        config=config,
+
+        context=context
+
+    )
+
+    return result
+
+===== SUPERVISOR =====
+
+def select_agents(question):
+
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("Question cannot be empty.")
+
+    q = question.lower()
+
+    selected = []
+
+    def contains(words):
+        return any(word in q for word in words)
+
+    # Data analysis
+    analytics_words = [
+        "analyze", "analysis", "dataset", "data",
+        "sales", "profit", "revenue", "average",
+        "total", "highest", "lowest", "compare",
+        "comparison", "category", "region",
+        "statistics", "summary", "trend"
+    ]
+
+    if contains(analytics_words):
+        selected.append("data_analyst")
+
+    # Tool calling
+    tool_words = [
+        "which category", "which region",
+        "find the highest", "find the lowest",
+        "calculate", "how many", "show me",
+        "what is the total", "compare"
+    ]
+
+    if contains(tool_words):
+        selected.append("tool_calling")
+
+    # SQL Agent
+    sql_words = [
+        "database", "sql", "stored datasets",
+        "analysis history", "database records",
+        "postgresql", "stored analyses"
+    ]
+
+    if contains(sql_words):
+        selected.append("sql")
+
+    # ML prediction
+    ml_words = [
+        "predict", "prediction", "forecast",
+        "machine learning", "train a model",
+        "train model", "classification",
+        "regression", "future sales"
+    ]
+
+    if contains(ml_words):
+        selected.append("ml_prediction")
+
+    # Root cause analysis
+    root_cause_words = [
+        "root cause", "why did", "why is",
+        "why are", "reason for", "reason behind",
+        "decline", "decrease", "drop",
+        "unusual", "anomaly", "anomalies",
+        "risk", "correlation"
+    ]
+
+    if contains(root_cause_words):
+        selected.append("root_cause")
+
+    # Visualization
+    visualization_words = [
+        "chart", "charts", "plot", "plots",
+        "visualization", "visualize",
+        "graph", "dashboard", "heatmap"
+    ]
+
+    if contains(visualization_words):
+        selected.append("visualization")
+
+    # Decision support
+    decision_words = [
+        "recommend", "recommendation",
+        "decision", "action plan",
+        "improve", "strategy",
+        "business impact", "what should"
+    ]
+
+    if contains(decision_words):
+        selected.append("decision_support")
+
+    # General analytical request
+    if not selected and contains(
+        ["help", "explain", "business", "question"]
+    ):
+        selected.append("data_analyst")
+
+    # Remove duplicates while preserving order.
+    selected = list(dict.fromkeys(selected))
+
+    return selected
+
+
+def supervisor_node(state):
+
+    question = state.get("question", "")
+
+    selected_agents = select_agents(question)
+
+    print("\n========== SUPERVISOR ==========")
+    print("Question:", question)
+    print("Selected agents:", selected_agents)
+
+    return {
+        "selected_agents": selected_agents,
+        "route": "analytics" if selected_agents else "general"
+    }
+
+===== DECISION SUPPORT =====
+
+import json
+
+
+def run_decision_support_agent(
+    question,
+    analyst_result=None,
+    root_cause_result=None,
+    prediction_result=None,
+    visualization_result=None,
+    use_llm=False
+):
+    """
+    Combine specialist agent outputs into business decisions.
+    """
+
+    analyst_result = analyst_result or {}
+    root_cause_result = root_cause_result or {}
+    prediction_result = prediction_result or {}
+    visualization_result = visualization_result or {}
+
+    evidence = []
+    recommendations = []
+    risks = []
+
+    # -------------------------------------------------
+    # 1. Collect Data Analyst evidence
+    # -------------------------------------------------
+
+    if analyst_result.get("status") == "success":
+
+        evidence.append({
+            "source": "Data Analyst Agent",
+            "finding": "Data analysis completed successfully."
+        })
+
+    # -------------------------------------------------
+    # 2. Collect Root Cause evidence
+    # -------------------------------------------------
+
+    if root_cause_result.get("status") == "success":
+
+        observations = root_cause_result.get(
+            "observations",
+            []
+        )
+
+        for observation in observations:
+
+            evidence.append({
+                "source": "Root Cause Agent",
+                "finding": observation
+            })
+
+        anomalies = root_cause_result.get(
+            "anomalies",
+            {}
+        )
+
+        anomaly_count = anomalies.get("count", 0)
+
+        if anomaly_count > 0:
+
+            risks.append({
+                "risk": (
+                    f"{anomaly_count} unusual values were "
+                    "detected in the selected metric."
+                ),
+                "priority": "Medium",
+                "reason": (
+                    "These values may influence business "
+                    "analysis and should be investigated."
+                )
+            })
+
+            recommendations.append({
+                "action": (
+                    "Investigate unusual metric values "
+                    "before making major business decisions."
+                ),
+                "priority": "High",
+                "basis": "IQR anomaly detection"
+            })
+
+        group_comparisons = root_cause_result.get(
+            "group_comparisons",
+            []
+        )
+
+        if group_comparisons:
+
+            recommendations.append({
+                "action": (
+                    "Investigate the reasons behind "
+                    "differences in group-level performance."
+                ),
+                "priority": "Medium",
+                "basis": "Group-level metric comparison"
+            })
+
+        time_trend = root_cause_result.get(
+            "time_trend",
+            []
+        )
+
+        if len(time_trend) >= 2:
+
+            first_value = time_trend[0]["total"]
+            last_value = time_trend[-1]["total"]
+
+            if last_value < first_value:
+
+                recommendations.append({
+                    "action": (
+                        "Review the periods with declining "
+                        "metric values and investigate "
+                        "operational or market changes."
+                    ),
+                    "priority": "High",
+                    "basis": "Observed downward period trend"
+                })
+
+            elif last_value > first_value:
+
+                recommendations.append({
+                    "action": (
+                        "Identify which factors coincide "
+                        "with the observed metric growth."
+                    ),
+                    "priority": "Medium",
+                    "basis": "Observed upward period trend"
+                })
+
+    # -------------------------------------------------
+    # 3. Collect ML Prediction evidence
+    # -------------------------------------------------
+
+    if prediction_result.get("status") == "success":
+
+        metrics = prediction_result.get(
+            "metrics",
+            {}
+        )
+
+        evidence.append({
+            "source": "ML Prediction Agent",
+            "finding": "Prediction model training completed.",
+            "metrics": metrics
+        })
+
+        recommendations.append({
+            "action": (
+                "Validate model predictions against new "
+                "unseen business data before using them "
+                "for operational decisions."
+            ),
+            "priority": "Medium",
+            "basis": "ML prediction results"
+        })
+
+        risks.append({
+            "risk": (
+                "Model performance may change when new "
+                "business data becomes available."
+            ),
+            "priority": "Medium",
+            "reason": (
+                "Model quality should be monitored "
+                "after deployment."
+            )
+        })
+
+    elif prediction_result.get("status") == "confirmation_required":
+
+        evidence.append({
+            "source": "ML Prediction Agent",
+            "finding": (
+                "Prediction task requires user confirmation."
+            )
+        })
+
+    # -------------------------------------------------
+    # 4. Collect visualization evidence
+    # -------------------------------------------------
+
+    if visualization_result.get("status") == "success":
+
+        evidence.append({
+            "source": "Visualization Agent",
+            "finding": (
+                f"{visualization_result.get('total_charts', 0)} "
+                "charts generated."
+            )
+        })
+
+    # -------------------------------------------------
+    # 5. Default recommendation when evidence is limited
+    # -------------------------------------------------
+
+    if not recommendations:
+
+        recommendations.append({
+            "action": (
+                "Collect more relevant business data and "
+                "complete the required analysis before "
+                "making strategic decisions."
+            ),
+            "priority": "High",
+            "basis": "Insufficient analysis evidence"
+        })
+
+    # -------------------------------------------------
+    # 6. Optional Groq explanation
+    # -------------------------------------------------
+
+    llm_explanation = None
+
+    if use_llm:
+
+        prompt = f"""
+You are a senior business decision support analyst.
+
+User question:
+{question}
+
+Available evidence:
+{json.dumps(evidence, indent=2)}
+
+Existing recommendations:
+{json.dumps(recommendations, indent=2)}
+
+Risks:
+{json.dumps(risks, indent=2)}
+
+Instructions:
+1. Use only the supplied evidence.
+2. Never invent numbers, findings, or business facts.
+3. Clearly separate facts from assumptions.
+4. Do not claim correlation proves causation.
+5. Give practical, measurable recommendations.
+6. Mention when evidence is insufficient.
+7. Prioritize recommendations by business importance.
+
+Prepare:
+- Executive summary
+- Key findings
+- Recommended actions
+- Business risks
+- Further investigation required
+"""
+
+        try:
+
+            from backend.agents.llm_client import llm
+
+            response = llm.invoke(prompt)
+
+            llm_explanation = response.content
+
+        except Exception as error:
+
+            llm_explanation = (
+                "LLM decision explanation unavailable: "
+                + str(error)
+            )
+
+    # -------------------------------------------------
+    # 7. Final decision support result
+    # -------------------------------------------------
+
+    return {
+        "status": "success",
+        "question": question,
+        "evidence": evidence,
+        "recommendations": recommendations,
+        "risks": risks,
+        "llm_explanation": llm_explanation,
+        "limitations": [
+            "Recommendations depend on the supplied agent outputs.",
+            "Predictions are not guaranteed future outcomes.",
+            "Business actions should be validated using domain knowledge."
+        ]
+    }
+
+===== FRONTEND AI ANALYST =====
+
+import { useEffect, useState } from "react";
+
+import {
+  Bot,
+  Sparkles,
+  Send,
+  Database,
+  BrainCircuit,
+  CheckCircle2,
+  AlertCircle,
+  Loader2,
+  Lightbulb,
+  ChevronDown,
+  ChevronUp,
+  Cpu,
+  ShieldAlert,
+} from "lucide-react";
+
+import { runAIAnalysis } from "../services/api";
+
+
+const suggestedQuestions = [
+  "Analyze the dataset and summarize its important business insights.",
+
+  "Which category has the highest total sales and lowest total profit?",
+
+  "Find unusual patterns and potential business risks.",
+
+  "Compare the performance of different business categories.",
+
+  "What actions can improve business performance?",
+];
+
+
+function AIAnalyst({ datasets = [] }) {
+
+  // --------------------------------------------------
+  // STATE
+  // --------------------------------------------------
+
+  const [selectedDatasetId, setSelectedDatasetId] =
+    useState("");
+
+  const [question, setQuestion] =
+    useState("");
+
+  const [metricColumn, setMetricColumn] =
+    useState("");
+
+  const [enableLLM, setEnableLLM] =
+    useState(false);
+
+  const [loading, setLoading] =
+    useState(false);
+
+  const [response, setResponse] =
+    useState(null);
+
+  const [error, setError] =
+    useState("");
+
+  const [showAgentResults, setShowAgentResults] =
+    useState(false);
+
+
+  // --------------------------------------------------
+  // SELECT FIRST DATASET WHEN DATASETS LOAD
+  // --------------------------------------------------
+
+  useEffect(() => {
+
+    if (datasets.length > 0 && !selectedDatasetId) {
+
+      const firstDataset =
+        datasets[0].dataset_id || datasets[0].id;
+
+      setSelectedDatasetId(firstDataset);
+
+    }
+
+  }, [datasets, selectedDatasetId]);
+
+
+  // --------------------------------------------------
+  // SELECTED DATASET DETAILS
+  // --------------------------------------------------
+
+  const selectedDataset = datasets.find(
+    (dataset) =>
+      (dataset.dataset_id || dataset.id) === selectedDatasetId
+  );
+
+
+  // --------------------------------------------------
+  // RUN ANALYSIS
+  // --------------------------------------------------
+
+  async function handleRunAnalysis() {
+
+    if (!selectedDatasetId) {
+
+      setError("Please select a dataset.");
+
+      return;
+    }
+
+    if (!question.trim()) {
+
+      setError("Please enter a business question.");
+
+      return;
+    }
+
+    try {
+
+      setLoading(true);
+
+      setError("");
+
+      setResponse(null);
+
+      setShowAgentResults(false);
+
+
+      const result = await runAIAnalysis(
+
+        selectedDatasetId,
+
+        {
+          question: question.trim(),
+
+          enable_llm_agents: enableLLM,
+
+          metric_column: metricColumn.trim() || null,
+
+          semantic_mapping: {},
+        }
+
+      );
+
+
+      setResponse(result);
+
+    } catch (err) {
+
+      console.error(
+        "AI analysis error:",
+        err
+      );
+
+      const detail = err.response?.data?.detail;
+
+      if (typeof detail === "string") {
+
+        setError(detail);
+
+      } else if (detail) {
+
+        setError(JSON.stringify(detail, null, 2));
+
+      } else if (err.code === "ECONNABORTED") {
+
+        setError(
+          "Analysis timed out. Try a smaller dataset or disable LLM calls."
+        );
+
+      } else {
+
+        setError(
+          "Unable to complete AI analysis. Check the backend terminal."
+        );
+
+      }
+
+    } finally {
+
+      setLoading(false);
+
+    }
+
+  }
+
+
+  // --------------------------------------------------
+  // FORMAT AGENT NAMES
+  // --------------------------------------------------
+
+  function formatAgentName(name) {
+
+    return String(name || "")
+      .replaceAll("_", " ")
+      .replace(/\b\w/g, (letter) => letter.toUpperCase());
+
+  }
+
+
+  // --------------------------------------------------
+  // RENDER
+  // --------------------------------------------------
+
+  return (
+
+    <div className="space-y-6">
+
+      {/* PAGE HEADER */}
+
+      <div className="flex flex-wrap items-center justify-between gap-4">
+
+        <div>
+
+          <div className="flex items-center gap-2">
+
+            <div className="rounded-xl bg-indigo-100 p-2 text-indigo-700">
+
+              <Bot size={25} />
+
+            </div>
+
+            <h2 className="text-2xl font-bold text-slate-900">
+
+              AI Business Analyst
+
+            </h2>
+
+          </div>
+
+          <p className="mt-2 text-sm text-slate-500">
+
+            Ask questions, discover business insights and receive
+            recommendations using your multi-agent AI system.
+
+          </p>
+
+        </div>
+
+        <div className="rounded-xl border border-indigo-100 bg-indigo-50 px-4 py-2">
+
+          <div className="flex items-center gap-2 text-sm font-semibold text-indigo-700">
+
+            <Sparkles size={17} />
+
+            InsightForge AI
+
+          </div>
+
+          <p className="mt-1 text-xs text-indigo-500">
+
+            Multi-Agent Intelligence
+
+          </p>
+
+        </div>
+
+      </div>
+
+
+      {/* DATASET AND QUESTION PANEL */}
+
+      <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+
+        <div className="mb-6 flex items-center gap-2">
+
+          <Database size={20} className="text-indigo-600" />
+
+          <h3 className="text-lg font-bold text-slate-900">
+
+            Analysis Configuration
+
+          </h3>
+
+        </div>
+
+
+        {/* DATASET SELECTION */}
+
+        <div>
+
+          <label className="mb-2 block text-sm font-semibold text-slate-700">
+
+            Select Dataset
+
+          </label>
+
+          <select
+
+            value={selectedDatasetId}
+
+            onChange={(event) => {
+
+              setSelectedDatasetId(event.target.value);
+
+              setResponse(null);
+
+              setError("");
+
+            }}
+
+            disabled={loading}
+
+            className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+
+          >
+
+            <option value="">
+
+              Select an uploaded dataset
+
+            </option>
+
+            {datasets.map((dataset) => {
+
+              const id =
+                dataset.dataset_id || dataset.id;
+
+              const name =
+                dataset.filename || dataset.name;
+
+              return (
+
+                <option key={id} value={id}>
+
+                  {name}
+
+                </option>
+
+              );
+
+            })}
+
+          </select>
+
+          {selectedDataset && (
+
+            <div className="mt-3 flex flex-wrap gap-4 text-xs text-slate-500">
+
+              <span>
+
+                Rows: {selectedDataset.rows ?? "—"}
+
+              </span>
+
+              <span>
+
+                Columns: {selectedDataset.columns ?? "—"}
+
+              </span>
+
+              <span>
+
+                File: {selectedDataset.filename || selectedDataset.name}
+
+              </span>
+
+            </div>
+
+          )}
+
+          {datasets.length === 0 && (
+
+            <p className="mt-2 text-sm text-amber-600">
+
+              No datasets available. Upload a dataset from the Datasets page first.
+
+            </p>
+
+          )}
+
+        </div>
+
+
+        {/* QUESTION INPUT */}
+
+        <div className="mt-6">
+
+          <label className="mb-2 block text-sm font-semibold text-slate-700">
+
+            Ask Your Business Question
+
+          </label>
+
+          <textarea
+
+            value={question}
+
+            onChange={(event) => setQuestion(event.target.value)}
+
+            placeholder="Example: Analyze total sales and profit by category. Identify the highest-performing category and recommend business actions."
+
+            rows={5}
+
+            maxLength={2000}
+
+            disabled={loading}
+
+            className="w-full resize-y rounded-xl border border-slate-300 px-4 py-3 text-sm leading-6 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+
+          />
+
+          <div className="mt-1 text-right text-xs text-slate-400">
+
+            {question.length}/2000 characters
+
+          </div>
+
+        </div>
+
+
+        {/* OPTIONAL METRIC COLUMN */}
+
+        <div className="mt-5">
+
+          <label className="mb-2 block text-sm font-semibold text-slate-700">
+
+            Metric Column
+
+            <span className="ml-2 font-normal text-slate-400">
+
+              Optional – useful for root-cause analysis
+
+            </span>
+
+          </label>
+
+          <input
+
+            type="text"
+
+            value={metricColumn}
+
+            onChange={(event) => setMetricColumn(event.target.value)}
+
+            placeholder="Example: Profit or Salary"
+
+            disabled={loading}
+
+            className="w-full rounded-xl border border-slate-300 px-4 py-3 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+
+          />
+
+          <p className="mt-1 text-xs text-slate-400">
+
+            Enter the exact numeric column name from your dataset when asking why a metric changes.
+
+          </p>
+
+        </div>
+
+
+        {/* LLM CONFIGURATION */}
+
+        <div className="mt-6 rounded-xl border border-slate-200 bg-slate-50 p-4">
+
+          <div className="flex flex-wrap items-center justify-between gap-4">
+
+            <div className="flex items-center gap-3">
+
+              <div className="rounded-lg bg-violet-100 p-2 text-violet-700">
+
+                <BrainCircuit size={20} />
+
+              </div>
+
+              <div>
+
+                <p className="text-sm font-semibold text-slate-800">
+
+                  Enable LLM-powered agents
+
+                </p>
+
+                <p className="mt-1 text-xs text-slate-500">
+
+                  Uses your configured LLM provider when selected agents need it.
+
+                </p>
+
+              </div>
+
+            </div>
+
+            <label className="flex cursor-pointer items-center gap-2">
+
+              <input
+
+                type="checkbox"
+
+                checked={enableLLM}
+
+                onChange={(event) => setEnableLLM(event.target.checked)}
+
+                disabled={loading}
+
+                className="h-4 w-4 accent-indigo-600"
+
+              />
+
+              <span className="text-sm font-semibold text-slate-700">
+
+                {enableLLM ? "Enabled" : "Disabled"}
+
+              </span>
+
+            </label>
+
+          </div>
+
+          {enableLLM && (
+
+            <p className="mt-3 text-xs leading-5 text-amber-700">
+
+              LLM requests consume provider quota. If the provider is rate-limited
+              or unavailable, the affected agent may return an error while other
+              agents continue where possible.
+
+            </p>
+
+          )}
+
+        </div>
+
+
+        {/* RUN BUTTON */}
+
+        <div className="mt-6 flex flex-wrap items-center gap-3">
+
+          <button
+
+            type="button"
+
+            onClick={handleRunAnalysis}
+
+            disabled={
+              loading ||
+              !selectedDatasetId ||
+              !question.trim()
+            }
+
+            className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+
+          >
+
+            {loading ? (
+
+              <>
+
+                <Loader2 size={18} className="animate-spin" />
+
+                Analyzing Dataset...
+
+              </>
+
+            ) : (
+
+              <>
+
+                <Send size={17} />
+
+                Run AI Analysis
+
+              </>
+
+            )}
+
+          </button>
+
+
+          <button
+
+            type="button"
+
+            onClick={() => {
+
+              setQuestion("");
+
+              setMetricColumn("");
+
+              setResponse(null);
+
+              setError("");
+
+            }}
+
+            disabled={loading}
+
+            className="rounded-xl border border-slate-300 px-5 py-3 text-sm font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+
+          >
+
+            Clear
+
+          </button>
+
+        </div>
+
+      </div>
+
+
+      {/* SUGGESTED QUESTIONS */}
+
+      <div className="rounded-2xl border border-slate-200 bg-white p-6">
+
+        <div className="mb-4 flex items-center gap-2">
+
+          <Lightbulb size={19} className="text-amber-500" />
+
+          <h3 className="font-bold text-slate-900">
+
+            Suggested Business Questions
+
+          </h3>
+
+        </div>
+
+        <div className="grid gap-3 md:grid-cols-2">
+
+          {suggestedQuestions.map((item, index) => (
+
+            <button
+
+              key={index}
+
+              type="button"
+
+              disabled={loading}
+
+              onClick={() => {
+
+                setQuestion(item);
+
+                setError("");
+
+              }}
+
+              className="rounded-xl border border-slate-200 p-4 text-left text-sm text-slate-600 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 disabled:opacity-50"
+
+            >
+
+              {item}
+
+            </button>
+
+          ))}
+
+        </div>
+
+      </div>
+
+
+      {/* ERROR MESSAGE */}
+
+      {error && (
+
+        <div className="rounded-xl border border-red-200 bg-red-50 p-4">
+
+          <div className="flex items-start gap-3">
+
+            <AlertCircle size={20} className="mt-0.5 shrink-0 text-red-600" />
+
+            <div>
+
+              <p className="font-semibold text-red-800">
+
+                Analysis could not be completed
+
+              </p>
+
+              <pre className="mt-2 whitespace-pre-wrap break-words text-sm text-red-700">
+
+                {error}
+
+              </pre>
+
+            </div>
+
+          </div>
+
+        </div>
+
+      )}
+
+
+      {/* LOADING MESSAGE */}
+
+      {loading && (
+
+        <div className="rounded-2xl border border-indigo-200 bg-indigo-50 p-6">
+
+          <div className="flex items-center gap-3">
+
+            <Loader2 size={25} className="animate-spin text-indigo-600" />
+
+            <div>
+
+              <p className="font-semibold text-indigo-900">
+
+                Your AI agents are analyzing the dataset
+
+              </p>
+
+              <p className="mt-1 text-sm text-indigo-600">
+
+                This may take some time depending on dataset size and LLM usage.
+
+              </p>
+
+            </div>
+
+          </div>
+
+        </div>
+
+      )}
+
+
+      {/* ANALYSIS RESPONSE */}
+
+      {response && (
+
+        <div className="space-y-5">
+
+
+          {/* RESPONSE HEADER */}
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+
+              <div className="flex items-center gap-2">
+
+                <Sparkles size={21} className="text-indigo-600" />
+
+                <h3 className="text-lg font-bold text-slate-900">
+
+                  AI Analysis Report
+
+                </h3>
+
+              </div>
+
+              <span className={
+
+                response.status === "success"
+
+                  ? "rounded-full bg-green-100 px-3 py-1 text-xs font-semibold text-green-700"
+
+                  : response.status === "partial"
+
+                    ? "rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-700"
+
+                    : "rounded-full bg-red-100 px-3 py-1 text-xs font-semibold text-red-700"
+
+              }>
+
+                {String(response.status || "unknown").toUpperCase()}
+
+              </span>
+
+            </div>
+
+            <p className="mt-3 text-sm text-slate-500">
+
+              Dataset: {response.dataset_name}
+
+            </p>
+
+            <p className="mt-1 text-sm text-slate-500">
+
+              Question: {response.question}
+
+            </p>
+
+          </div>
+
+
+          {/* DATASET OVERVIEW */}
+
+          {response.dataset_overview && (
+
+            <div className="grid gap-4 sm:grid-cols-3">
+
+              <div className="rounded-xl border border-slate-200 bg-white p-5">
+
+                <p className="text-xs font-semibold uppercase text-slate-400">
+
+                  Rows
+
+                </p>
+
+                <p className="mt-2 text-2xl font-bold text-slate-900">
+
+                  {response.dataset_overview.rows}
+
+                </p>
+
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-white p-5">
+
+                <p className="text-xs font-semibold uppercase text-slate-400">
+
+                  Columns
+
+                </p>
+
+                <p className="mt-2 text-2xl font-bold text-slate-900">
+
+                  {response.dataset_overview.columns}
+
+                </p>
+
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-white p-5">
+
+                <p className="text-xs font-semibold uppercase text-slate-400">
+
+                  Agents Executed
+
+                </p>
+
+                <p className="mt-2 text-2xl font-bold text-slate-900">
+
+                  {response.executed_agents?.length || 0}
+
+                </p>
+
+              </div>
+
+            </div>
+
+          )}
+
+
+          {/* FINAL ANSWER */}
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+
+            <div className="mb-4 flex items-center gap-2">
+
+              <Bot size={21} className="text-indigo-600" />
+
+              <h3 className="text-lg font-bold text-slate-900">
+
+                Final Business Analysis
+
+              </h3>
+
+            </div>
+
+            <div className="whitespace-pre-wrap break-words text-sm leading-7 text-slate-700">
+
+              {response.answer || "No final answer was generated."}
+
+            </div>
+
+          </div>
+
+
+          {/* AGENT EXECUTION */}
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-6">
+
+            <div className="mb-4 flex items-center gap-2">
+
+              <Cpu size={20} className="text-indigo-600" />
+
+              <h3 className="text-lg font-bold text-slate-900">
+
+                Agent Execution Summary
+
+              </h3>
+
+            </div>
+
+
+            <div className="grid gap-4 md:grid-cols-2">
+
+              <div className="rounded-xl bg-slate-50 p-4">
+
+                <p className="mb-3 text-sm font-semibold text-slate-700">
+
+                  Selected Agents
+
+                </p>
+
+                {response.selected_agents?.length > 0 ? (
+
+                  response.selected_agents.map((agent) => (
+
+                    <div key={agent} className="mb-2 flex items-center gap-2 text-sm text-slate-600">
+
+                      <BrainCircuit size={15} className="text-indigo-500" />
+
+                      {formatAgentName(agent)}
+
+                    </div>
+
+                  ))
+
+                ) : (
+
+                  <p className="text-sm text-slate-400">
+
+                    No agents selected.
+
+                  </p>
+
+                )}
+
+              </div>
+
+
+              <div className="rounded-xl bg-slate-50 p-4">
+
+                <p className="mb-3 text-sm font-semibold text-slate-700">
+
+                  Executed Agents
+
+                </p>
+
+                {response.executed_agents?.length > 0 ? (
+
+                  response.executed_agents.map((agent) => (
+
+                    <div key={agent} className="mb-2 flex items-center gap-2 text-sm text-slate-600">
+
+                      <CheckCircle2 size={15} className="text-green-600" />
+
+                      {formatAgentName(agent)}
+
+                    </div>
+
+                  ))
+
+                ) : (
+
+                  <p className="text-sm text-slate-400">
+
+                    No agents completed successfully.
+
+                  </p>
+
+                )}
+
+              </div>
+
+            </div>
+
+          </div>
+
+
+          {/* AGENT RESULTS */}
+
+          <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
+
+            <button
+
+              type="button"
+
+              onClick={() => setShowAgentResults(!showAgentResults)}
+
+              className="flex w-full items-center justify-between p-5 text-left"
+
+            >
+
+              <div>
+
+                <h3 className="font-bold text-slate-900">
+
+                  Detailed Agent Results
+
+                </h3>
+
+                <p className="mt-1 text-xs text-slate-500">
+
+                  View the structured outputs returned by individual agents.
+
+                </p>
+
+              </div>
+
+              {showAgentResults ? (
+
+                <ChevronUp size={20} />
+
+              ) : (
+
+                <ChevronDown size={20} />
+
+              )}
+
+            </button>
+
+
+            {showAgentResults && (
+
+              <div className="space-y-4 border-t border-slate-200 p-5">
+
+                {Object.entries(response.agent_results || {}).map(
+
+                  ([agent, result]) => (
+
+                    <div key={agent} className="rounded-xl bg-slate-50 p-4">
+
+                      <h4 className="mb-2 text-sm font-bold text-slate-800">
+
+                        {formatAgentName(agent)}
+
+                      </h4>
+
+                      {result ? (
+
+                        <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words text-xs leading-5 text-slate-600">
+
+                          {JSON.stringify(result, null, 2)}
+
+                        </pre>
+
+                      ) : (
+
+                        <p className="text-xs text-slate-400">
+
+                          This agent did not return a result for this question.
+
+                        </p>
+
+                      )}
+
+                    </div>
+
+                  )
+
+                )}
+
+              </div>
+
+            )}
+
+          </div>
+
+
+          {/* ERRORS */}
+
+          {response.errors?.length > 0 && (
+
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-5">
+
+              <div className="mb-3 flex items-center gap-2">
+
+                <ShieldAlert size={19} className="text-amber-700" />
+
+                <h3 className="font-bold text-amber-900">
+
+                  Agent Warnings and Errors
+
+                </h3>
+
+              </div>
+
+              {response.errors.map((item, index) => (
+
+                <div key={index} className="mb-2 text-sm text-amber-800">
+
+                  <strong>{formatAgentName(item.agent || item.module)}:</strong>{" "}
+
+                  {item.error || item.message}
+
+                </div>
+
+              ))}
+
+            </div>
+
+          )}
+
+
+        </div>
+
+      )}
+
+    </div>
+
+  );
+
+}
+
+
+export default AIAnalyst;
+
+===== FRONTEND API =====
+
+import axios from "axios";
+
+const api = axios.create({
+  baseURL:
+    import.meta.env.VITE_API_BASE_URL ||
+    "http://127.0.0.1:8000",
+
+  timeout: 180000,
+});
+
+
+// =====================================================
+// 1. FETCH ALL DATASETS
+// =====================================================
+
+export async function getDatasets() {
+
+  const response = await api.get(
+    "/api/datasets"
+  );
+
+  return response.data.datasets;
+}
+
+
+// =====================================================
+// 2. UPLOAD DATASET
+// =====================================================
+
+export async function uploadDataset(file) {
+
+  const formData = new FormData();
+
+  formData.append("file", file);
+
+  const response = await api.post(
+    "/api/upload",
+    formData
+  );
+
+  return response.data;
+}
+
+
+// =====================================================
+// 3. FETCH DATASET PROFILE
+// =====================================================
+
+export async function getDatasetProfile(datasetId) {
+
+  const response = await api.get(
+    `/api/datasets/${datasetId}/profile`
+  );
+
+  return response.data;
+}
+
+
+// =====================================================
+// 4. CLEAN DATASET
+// =====================================================
+
+export async function cleanDataset(datasetId) {
+
+  const response = await api.post(
+    `/api/datasets/${datasetId}/clean`
+  );
+
+  return response.data;
+}
+
+
+// =====================================================
+// 5. GENERATE EDA
+// =====================================================
+
+export async function getEda(datasetId) {
+
+  const response = await api.get(
+    `/api/datasets/${datasetId}/eda`
+  );
+
+  return response.data;
+}
+
+
+// =====================================================
+// 6. BUILD EDA CHART URL
+// =====================================================
+
+export function getEdaChartUrl(datasetId, chartPath) {
+
+  const filename = String(chartPath)
+    .split(/[\\/]/)
+    .pop();
+
+  return (
+    `${api.defaults.baseURL}/api/datasets/` +
+    `${datasetId}/eda/charts/${encodeURIComponent(filename)}`
+  );
+}
+
+
+// =====================================================
+// 7. CALCULATE KPIs
+// =====================================================
+
+export async function getKpis(
+  datasetId,
+  semanticMapping = {}
+) {
+
+  const response = await api.post(
+    `/api/datasets/${datasetId}/kpis`,
+    {
+      semantic_mapping: semanticMapping,
+    }
+  );
+
+  return response.data;
+}
+
+
+// =====================================================
+// 8. RUN AI BUSINESS ANALYSIS
+// =====================================================
+
+export async function runAIAnalysis(
+  datasetId,
+  analysisData
+) {
+
+  const response = await api.post(
+
+    `/api/datasets/${datasetId}/analyze`,
+
+    {
+      question: analysisData.question,
+
+      enable_llm_agents:
+        analysisData.enable_llm_agents ?? false,
+
+      semantic_mapping:
+        analysisData.semantic_mapping || {},
+
+      target_column:
+        analysisData.target_column || null,
+
+      task_type:
+        analysisData.task_type || null,
+
+      feature_columns:
+        analysisData.feature_columns || null,
+
+      confirm_task:
+        analysisData.confirm_task ?? false,
+
+      metric_column:
+        analysisData.metric_column || null,
+
+      group_columns:
+        analysisData.group_columns || null,
+
+      date_column:
+        analysisData.date_column || null,
+    },
+
+    {
+      timeout: 180000,
+    }
+
+  );
+
+  return response.data;
+}
+
+
+// =====================================================
+// DEFAULT AXIOS CLIENT
+// =====================================================
+
+export default api;
+
+===== FRONTEND APP =====
+
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+
+import {
+  BrowserRouter,
+  Routes,
+  Route,
+} from "react-router-dom";
+
+import Sidebar from "./components/Sidebar";
+import Topbar from "./components/Topbar";
+
+import Dashboard from "./pages/Dashboard";
+import Datasets from "./pages/Datasets";
+import AIAnalyst from "./pages/AIAnalyst";
+import Visualizations from "./pages/Visualizations";
+import MLPredictions from "./pages/MLPredictions";
+import AnalysisHistory from "./pages/AnalysisHistory";
+import KPIDashboard from "./pages/KPIDashboard";
+
+import {
+  getDatasets,
+  uploadDataset,
+  getDatasetProfile,
+} from "./services/api";
+
+
+function AppContent() {
+
+  // Application state
+  const [datasets, setDatasets] = useState([]);
+
+  const [selectedDatasetId, setSelectedDatasetId] =
+    useState("");
+
+  const [profile, setProfile] = useState(null);
+
+  const [loading, setLoading] = useState(true);
+
+  const [profileLoading, setProfileLoading] =
+    useState(false);
+
+  const [uploading, setUploading] = useState(false);
+
+  const [error, setError] = useState("");
+
+  const [profileError, setProfileError] = useState("");
+
+  const [message, setMessage] = useState("");
+
+  const fileInputRef = useRef(null);
+
+
+  // Function 1: Load datasets from backend.
+  const fetchDatasets = useCallback(async () => {
+
+    try {
+
+      setError("");
+
+      const backendDatasets = await getDatasets();
+
+      const formattedDatasets = backendDatasets.map(
+        (dataset) => {
+
+          const extension = dataset.filename
+            .split(".")
+            .pop()
+            .toUpperCase();
+
+          return {
+            id: dataset.dataset_id,
+            dataset_id: dataset.dataset_id,
+            name: dataset.filename,
+            filename: dataset.filename,
+            type: extension,
+            rows: dataset.rows,
+            columns: dataset.columns,
+            created_at: dataset.created_at,
+          };
+        }
+      );
+
+      setDatasets(formattedDatasets);
+
+      return formattedDatasets;
+
+    } catch (err) {
+
+      console.error("Dataset loading error:", err);
+
+      setError(
+        err.response?.data?.detail ||
+        "Unable to load datasets. Check the backend."
+      );
+
+      return [];
+
+    } finally {
+
+      setLoading(false);
+
+    }
+
+  }, []);
+
+
+  // Function 2: Load profile for selected dataset.
+  const fetchSelectedProfile = useCallback(
+    async (datasetId) => {
+
+      if (!datasetId) {
+        setProfile(null);
+        return;
+      }
+
+      try {
+
+        setProfileLoading(true);
+
+        setProfileError("");
+
+        setProfile(null);
+
+        const response = await getDatasetProfile(datasetId);
+
+        // Backend returns the report inside profile_report.
+        setProfile(response.profile_report);
+
+      } catch (err) {
+
+        console.error("Profile loading error:", err);
+
+        setProfileError(
+          err.response?.data?.detail ||
+          "Unable to generate the dataset profile."
+        );
+
+      } finally {
+
+        setProfileLoading(false);
+
+      }
+
+    },
+    []
+  );
+
+
+  // Function 3: Load saved datasets when application starts.
+  useEffect(() => {
+
+    fetchDatasets();
+
+  }, [fetchDatasets]);
+
+
+  // Function 4: Automatically fetch profile when selection changes.
+  useEffect(() => {
+
+    if (selectedDatasetId) {
+      fetchSelectedProfile(selectedDatasetId);
+    } else {
+      setProfile(null);
+    }
+
+  }, [selectedDatasetId, fetchSelectedProfile]);
+
+
+  // Function 5: Select a dataset.
+  function handleSelectDataset(datasetId) {
+
+    setSelectedDatasetId(datasetId);
+
+  }
+
+
+  // Function 6: Open file picker.
+  function openFilePicker() {
+
+    fileInputRef.current?.click();
+
+  }
+
+
+  // Function 7: Upload dataset.
+  async function handleFileUpload(event) {
+
+    const file = event.target.files?.[0];
+
+    if (!file) return;
+
+    event.target.value = "";
+
+    const extension = file.name
+      .split(".")
+      .pop()
+      .toLowerCase();
+
+    if (!["csv", "xls", "xlsx"].includes(extension)) {
+
+      setError("Please select a CSV, XLS, or XLSX file.");
+
+      return;
+    }
+
+    if (file.size > 20 * 1024 * 1024) {
+
+      setError("File size must not exceed 20 MB.");
+
+      return;
+    }
+
+    try {
+
+      setUploading(true);
+
+      setError("");
+
+      setMessage("");
+
+      const result = await uploadDataset(file);
+
+      const refreshedDatasets = await fetchDatasets();
+
+      // Automatically select the newly uploaded dataset.
+      const uploadedDataset = refreshedDatasets.find(
+        (dataset) => dataset.id === result.dataset_id
+      );
+
+      if (uploadedDataset) {
+
+        setSelectedDatasetId(result.dataset_id);
+
+      }
+
+      setMessage(
+        `${result.filename} uploaded successfully. ${result.rows} rows and ${result.columns} columns detected.`
+      );
+
+    } catch (err) {
+
+      console.error("Upload error:", err);
+
+      setError(
+        err.response?.data?.detail ||
+        "Dataset upload failed."
+      );
+
+    } finally {
+
+      setUploading(false);
+
+    }
+
+  }
+
+
+  return (
+
+    <div className="min-h-screen bg-slate-50">
+
+      <Sidebar />
+
+      <div className="min-h-screen lg:ml-64">
+
+        <Topbar />
+
+        <main className="mx-auto max-w-7xl p-5 sm:p-8">
+
+          {/* General application messages */}
+
+          {error && (
+
+            <div className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+              {error}
+            </div>
+
+          )}
+
+          {message && (
+
+            <div className="mb-5 rounded-xl border border-green-200 bg-green-50 p-4 text-sm text-green-700">
+              {message}
+            </div>
+
+          )}
+
+          {uploading && (
+
+            <div className="mb-5 rounded-xl border border-indigo-200 bg-indigo-50 p-4 text-sm text-indigo-700">
+              Uploading dataset...
+            </div>
+
+          )}
+
+
+          <Routes>
+
+            <Route
+              path="/"
+              element={
+                <Dashboard
+                  datasets={datasets}
+                  onUploadClick={openFilePicker}
+                />
+              }
+            />
+
+
+            <Route
+              path="/datasets"
+              element={
+                <Datasets
+                  datasets={datasets}
+                  loading={loading}
+                  uploading={uploading}
+                  selectedDatasetId={selectedDatasetId}
+                  onUploadClick={openFilePicker}
+                  onSelectDataset={handleSelectDataset}
+                  profile={profile}
+                  profileLoading={profileLoading}
+                  profileError={profileError}
+                />
+              }
+            />
+
+            <Route
+  path="/kpis"
+  element={<KPIDashboard datasets={datasets} />}
+/>
+
+
+           <Route
+  path="/ai-analyst"
+  element={<AIAnalyst datasets={datasets} />}
+/>
+
+
+           <Route
+  path="/visualizations"
+  element={
+    <Visualizations
+      datasets={datasets}
+      selectedDatasetId={selectedDatasetId}
+    />
+  }
+/>
+
+
+            <Route
+              path="/ml-predictions"
+              element={<MLPredictions />}
+            />
+
+
+            <Route
+              path="/history"
+              element={<AnalysisHistory />}
+            />
+
+
+            <Route
+              path="*"
+              element={
+                <div className="rounded-xl bg-white p-10 text-center">
+                  <h2 className="text-xl font-bold">
+                    Page not found
+                  </h2>
+
+                  <p className="mt-2 text-sm text-slate-500">
+                    The requested page does not exist.
+                  </p>
+                </div>
+              }
+            />
+
+          </Routes>
+
+        </main>
+
+      </div>
+
+
+      {/* Hidden file input */}
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".csv,.xls,.xlsx"
+        className="hidden"
+        onChange={handleFileUpload}
+      />
+
+    </div>
+
+  );
+
+}
+
+
+function App() {
+
+  return (
+
+    <BrowserRouter>
+
+      <AppContent />
+
+    </BrowserRouter>
+
+  );
+
+}
+
+
+export default App;

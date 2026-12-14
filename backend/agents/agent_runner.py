@@ -96,13 +96,15 @@ def run_specialist_agents(state, runtime):
             try:
 
                 print("\nRunning Data Analyst Agent...")
-
+                
                 analyst_result = run_data_analyst_agent(
-                    question=question,
-                    df=df,
-                    use_gemini=False,
-                    semantic_mapping=semantic_mapping
+                question=question,
+                df=df,
+                use_gemini=enable_llm,
+                semantic_mapping=semantic_mapping
                 )
+
+               
 
                 result["data_analyst_result"] = analyst_result
 

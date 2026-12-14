@@ -46,16 +46,26 @@ def specialist_node(
 # NODE 2: DECISION SUPPORT
 # =====================================================
 
-def decision_support_node(state: BusinessState):
+def decision_support_node(
+    state: BusinessState,
+    runtime: Runtime[BusinessContext]
+):
 
     print("\n========== DECISION SUPPORT NODE ==========")
 
     selected = state.get("selected_agents", [])
 
+    context = runtime.context
+
+    enable_llm = context.get(
+        "enable_llm_agents",
+        False
+    )
+
     should_run = (
         "decision_support" in selected
         or any(
-            key in state
+            state.get(key)
             for key in [
                 "root_cause_result",
                 "ml_prediction_result"
@@ -73,19 +83,24 @@ def decision_support_node(state: BusinessState):
 
         result = run_decision_support_agent(
             question=state["question"],
+
             analyst_result=state.get(
                 "data_analyst_result"
             ),
+
             root_cause_result=state.get(
                 "root_cause_result"
             ),
+
             prediction_result=state.get(
                 "ml_prediction_result"
             ),
+
             visualization_result=state.get(
                 "visualization_result"
             ),
-            use_llm=False
+
+            use_llm=enable_llm
         )
 
         return {

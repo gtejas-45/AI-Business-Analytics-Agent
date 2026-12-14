@@ -1,4 +1,5 @@
 import { NavLink } from "react-router-dom";
+import { TrendingUp } from "lucide-react";
 import {
   Activity,
   BarChart3,
@@ -17,6 +18,7 @@ const navigation = [
   { name: "Datasets", path: "/datasets", icon: Database },
   { name: "AI Analyst", path: "/ai-analyst", icon: Bot },
   { name: "Visualizations", path: "/visualizations", icon: BarChart3 },
+  { name: "KPI Dashboard", path: "/kpis", icon: TrendingUp },
   { name: "ML Predictions", path: "/ml-predictions", icon: BrainCircuit },
   { name: "Analysis History", path: "/history", icon: Clock3 },
 ];

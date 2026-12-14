@@ -196,10 +196,12 @@ def format_business_response(state):
                 f"- {error['agent']}: {error['error']}"
             )
 
-    status = (
-        "success" if executed
-        else "failed"
-    )
+    if executed and errors:
+        status = "partial"
+    elif executed:
+        status = "success"
+    else:
+        status = "failed"
 
     return {
         "status": status,
