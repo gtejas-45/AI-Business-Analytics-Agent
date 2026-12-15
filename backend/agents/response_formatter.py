@@ -39,10 +39,33 @@ def format_business_response(state):
         sections.append("## 2. Data Analyst Results")
         sections.append("")
 
-        sections.append(
-            "Data analysis was executed. "
-            "See the structured result for profiling, EDA, and KPIs."
-        )
+        profile = analyst.get("profile_report") or analyst.get("profile") or {}
+        overview = profile.get("dataset_overview") or {}
+        dq = profile.get("data_quality") or {}
+        kpis = (analyst.get("kpi_report") or analyst.get("kpis") or {}).get("business_kpis") or {}
+
+        if overview:
+            rows_val = overview.get("total_rows") or overview.get("rows", "—")
+            cols_val = overview.get("total_columns") or overview.get("columns", "—")
+            sections.append(
+                f"- Dataset Size: {rows_val} rows, "
+                f"{cols_val} columns"
+            )
+        if dq:
+            sections.append(
+                f"- Data Quality: {dq.get('missing_percentage', 0)}% missing values, "
+                f"{dq.get('duplicate_rows', 0)} duplicate rows"
+            )
+        for k, v in list(kpis.items())[:5]:
+            if not isinstance(v, (dict, list)):
+                label = str(k).replace("_", " ").title()
+                val_str = f"{v:,.2f}" if isinstance(v, (int, float)) else str(v)
+                sections.append(f"- {label}: {val_str}")
+
+        llm_note = (analyst.get("gemini_analysis") or {}).get("answer") or analyst.get("llm_answer")
+        if llm_note:
+            sections.append("")
+            sections.append(str(llm_note))
 
         sections.append("")
 
@@ -77,7 +100,17 @@ def format_business_response(state):
         sections.append("## 4. SQL Agent Results")
         sections.append("")
 
-        sections.append(str(sql_result))
+        if isinstance(sql_result, dict):
+            if sql_result.get("answer"):
+                sections.append(str(sql_result["answer"]))
+            elif sql_result.get("sql_query"):
+                sections.append(f"Executed SQL: `{sql_result['sql_query']}`")
+                rows = sql_result.get("rows") or []
+                sections.append(f"Rows returned: {len(rows)}")
+            else:
+                sections.append(str(sql_result))
+        else:
+            sections.append(str(sql_result))
         sections.append("")
 
     # ---------------------------------------------
@@ -91,7 +124,26 @@ def format_business_response(state):
         sections.append("## 5. ML Prediction Results")
         sections.append("")
 
-        sections.append(str(ml_result))
+        if isinstance(ml_result, dict):
+            status_ml = ml_result.get("status")
+            if status_ml == "success":
+                sections.append(
+                    f"- Target Column: {ml_result.get('target_column')} "
+                    f"({ml_result.get('task_type')})"
+                )
+                sections.append(f"- Model Used: {ml_result.get('model_name')}")
+                metrics = ml_result.get("metrics") or {}
+                for mk, mv in metrics.items():
+                    if not isinstance(mv, (dict, list)):
+                        sections.append(
+                            f"- {mk.replace('_', ' ').title()}: {mv}"
+                        )
+            elif ml_result.get("message"):
+                sections.append(str(ml_result["message"]))
+            else:
+                sections.append(str(ml_result))
+        else:
+            sections.append(str(ml_result))
         sections.append("")
 
     # ---------------------------------------------

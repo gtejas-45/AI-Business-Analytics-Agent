@@ -6,6 +6,7 @@ class BusinessState(TypedDict, total=False):
 
     # User input
     question: str
+    conversation_history: list
 
     # Dataset identification
     dataset_id: str

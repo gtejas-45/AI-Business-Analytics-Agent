@@ -1,4 +1,3 @@
-
 pandas
 numpy
 openpyxl
@@ -7,12 +6,18 @@ seaborn
 plotly
 scikit-learn
 scipy
+joblib
 fastapi
 uvicorn[standard]
 python-multipart
 pydantic
-jupyterlab
-ipykernel
+sqlalchemy
+psycopg[binary]
+sqlglot
+langgraph
+langchain-core
+langchain-groq
+groq
+python-dotenv
 pytest
 httpx
-python-dotenv

@@ -1,5 +1,5 @@
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import {
   Activity,
@@ -12,11 +12,16 @@ import {
   Layers,
   CalendarDays,
   Image,
+  FileDown,
+  Maximize2,
+  X,
 } from "lucide-react";
 
+import InteractiveChart from "../components/InteractiveChart";
 import {
   getEda,
   getEdaChartUrl,
+  getExportUrl,
 } from "../services/api";
 
 
@@ -294,7 +299,7 @@ function CategoricalAnalysis({ analysis }) {
 }
 
 
-function EDAResults({ datasetId, report }) {
+function EDAResults({ datasetId, report, onZoomChart = () => {} }) {
 
   if (!report) return null;
 
@@ -541,11 +546,35 @@ function EDAResults({ datasetId, report }) {
                   className="overflow-hidden rounded-2xl border border-slate-200 bg-white"
                 >
 
-                  <div className="border-b border-slate-200 p-4">
+                  <div className="flex items-center justify-between gap-2 border-b border-slate-200 p-4">
 
                     <h4 className="font-semibold text-slate-800">
                       {formatTitle(filename)}
                     </h4>
+
+                    <div className="flex items-center gap-2">
+                      <a
+                        href={imageUrl}
+                        download={filename}
+                        className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 hover:text-indigo-600"
+                        title="Download PNG"
+                      >
+                        <FileDown size={15} />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onZoomChart({
+                            title: formatTitle(filename),
+                            url: imageUrl,
+                          })
+                        }
+                        className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 hover:text-indigo-600"
+                        title="Expand chart"
+                      >
+                        <Maximize2 size={15} />
+                      </button>
+                    </div>
 
                   </div>
 
@@ -555,7 +584,13 @@ function EDAResults({ datasetId, report }) {
                       src={imageUrl}
                       alt={formatTitle(filename)}
                       loading="lazy"
-                      className="h-auto max-h-[420px] w-full object-contain"
+                      onClick={() =>
+                        onZoomChart({
+                          title: formatTitle(filename),
+                          url: imageUrl,
+                        })
+                      }
+                      className="h-auto max-h-[420px] w-full cursor-zoom-in object-contain"
                     />
 
                   </div>
@@ -579,14 +614,59 @@ function EDAResults({ datasetId, report }) {
 }
 
 
+function EDAResultsWithZoom({ datasetId, report }) {
+  const [zoomedChart, setZoomedChart] = useState(null);
+  return (
+    <>
+      <EDAResults
+        datasetId={datasetId}
+        report={report}
+        onZoomChart={setZoomedChart}
+      />
+      {zoomedChart && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4"
+          onClick={() => setZoomedChart(null)}
+        >
+          <div
+            className="max-h-[90vh] w-full max-w-4xl overflow-hidden rounded-2xl bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3">
+              <h4 className="font-bold text-slate-900">{zoomedChart.title}</h4>
+              <button
+                type="button"
+                onClick={() => setZoomedChart(null)}
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="p-4 text-center">
+              <img
+                src={zoomedChart.url}
+                alt={zoomedChart.title}
+                className="mx-auto max-h-[75vh] w-auto object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+
 function Visualizations({
   datasets = [],
   selectedDatasetId = "",
 }) {
 
-  const [datasetId, setDatasetId] = useState(
-    selectedDatasetId
-  );
+  const [manualDatasetId, setManualDatasetId] = useState("");
+  const datasetId =
+    manualDatasetId ||
+    selectedDatasetId ||
+    (datasets[0]?.dataset_id || datasets[0]?.id || "");
 
   const [report, setReport] = useState(null);
 
@@ -597,20 +677,10 @@ function Visualizations({
   const [message, setMessage] = useState("");
 
 
-  // Keep the selected dataset synchronized with App.jsx.
-  useEffect(() => {
-
-    if (selectedDatasetId) {
-      setDatasetId(selectedDatasetId);
-    }
-
-  }, [selectedDatasetId]);
-
-
   // Clear old results when the dataset changes.
   function handleDatasetChange(value) {
 
-    setDatasetId(value);
+    setManualDatasetId(value);
 
     setReport(null);
 
@@ -674,15 +744,49 @@ function Visualizations({
 
       {/* Heading */}
 
-      <section>
+      <section className="flex flex-wrap items-center justify-between gap-4">
 
-        <h2 className="text-2xl font-bold text-slate-900">
-          Exploratory Data Analysis
-        </h2>
+        <div>
+          <h2 className="text-2xl font-bold text-slate-900">
+            Exploratory Data Analysis & Visualizations
+          </h2>
 
-        <p className="mt-2 text-sm text-slate-500">
-          Explore distributions, column types, statistical patterns, correlations and generated charts.
-        </p>
+          <p className="mt-2 text-sm text-slate-500">
+            Explore interactive charts, distributions, column types, statistical patterns, and correlations.
+          </p>
+        </div>
+
+        {datasetId && (
+          <div className="flex flex-wrap gap-2">
+            <a
+              href={getExportUrl(datasetId, "pdf")}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <FileDown size={15} className="text-indigo-600" />
+              Export PDF
+            </a>
+            <a
+              href={getExportUrl(datasetId, "excel")}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <FileDown size={15} className="text-emerald-600" />
+              Export Excel
+            </a>
+            <a
+              href={getExportUrl(datasetId, "csv")}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <FileDown size={15} className="text-slate-600" />
+              CSV
+            </a>
+          </div>
+        )}
 
       </section>
 
@@ -751,7 +855,7 @@ function Visualizations({
 
             )}
 
-            {loading ? "Analyzing..." : "Run EDA"}
+            {loading ? "Analyzing..." : "Run Full EDA"}
 
           </button>
 
@@ -767,6 +871,10 @@ function Visualizations({
         </p>
 
       </section>
+
+      {/* Interactive Chart Explorer */}
+
+      <InteractiveChart datasetId={datasetId} />
 
 
       {/* Error */}
@@ -839,7 +947,7 @@ function Visualizations({
 
       {!loading && report && (
 
-        <EDAResults
+        <EDAResultsWithZoom
           datasetId={datasetId}
           report={report}
         />

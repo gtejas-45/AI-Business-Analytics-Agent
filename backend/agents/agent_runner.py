@@ -72,7 +72,23 @@ def run_specialist_agents(state, runtime):
     result = {}
 
     executed = list(state.get("executed_agents", []))
+    skipped = list(state.get("skipped_agents", []))
     errors = list(state.get("errors", []))
+
+    history = state.get("conversation_history") or []
+    contextual_question = question
+    if history:
+        recent_turns = history[-3:]
+        context_lines = [
+            f"- Previous Q: {turn.get('question', '')}\n  Previous Summary: {str(turn.get('answer', ''))[:300]}"
+            for turn in recent_turns
+            if turn.get("question")
+        ]
+        if context_lines:
+            contextual_question = (
+                f"{question}\n\nPrevious conversation context:\n"
+                + "\n".join(context_lines)
+            )
 
     if df is not None and not isinstance(df, pd.DataFrame):
 
@@ -98,7 +114,7 @@ def run_specialist_agents(state, runtime):
                 print("\nRunning Data Analyst Agent...")
                 
                 analyst_result = run_data_analyst_agent(
-                question=question,
+                question=contextual_question if enable_llm else question,
                 df=df,
                 use_gemini=enable_llm,
                 semantic_mapping=semantic_mapping
@@ -133,6 +149,10 @@ def run_specialist_agents(state, runtime):
         elif not enable_llm:
 
             print("Tool Calling Agent skipped: LLM disabled.")
+            skipped.append({
+                "agent": "tool_calling",
+                "reason": "Enable LLM-powered agents to run tool calling."
+            })
 
         else:
 
@@ -141,7 +161,7 @@ def run_specialist_agents(state, runtime):
                 print("\nRunning Tool Calling Agent...")
 
                 tool_result = ask_with_tools(
-                    question=question,
+                    question=contextual_question,
                     df=df
                 )
 
@@ -165,6 +185,10 @@ def run_specialist_agents(state, runtime):
         if not enable_llm:
 
             print("SQL Agent skipped: LLM disabled.")
+            skipped.append({
+                "agent": "sql",
+                "reason": "Enable LLM-powered agents to run natural language SQL queries."
+            })
 
         else:
 
@@ -173,7 +197,7 @@ def run_specialist_agents(state, runtime):
                 print("\nRunning SQL Agent...")
 
                 sql_result = run_sql_agent(
-                    question=question
+                    question=contextual_question
                 )
 
                 result["sql_result"] = sql_result
@@ -213,6 +237,10 @@ def run_specialist_agents(state, runtime):
                         "for prediction."
                     )
                 }
+                skipped.append({
+                    "agent": "ml_prediction",
+                    "reason": "Target column not specified. Select a target column or use the ML Predictions page."
+                })
 
             else:
 
@@ -274,6 +302,10 @@ def run_specialist_agents(state, runtime):
                         "for root cause analysis."
                     )
                 }
+                skipped.append({
+                    "agent": "root_cause",
+                    "reason": "Numeric metric column not specified."
+                })
 
             else:
 
@@ -322,9 +354,16 @@ def run_specialist_agents(state, runtime):
 
                 print("\nRunning Visualization Agent...")
 
+                ds_id = state.get("dataset_id")
+                chart_dir = (
+                    f"reports/eda/{ds_id}"
+                    if ds_id and ds_id != "workflow-dataset"
+                    else "outputs/workflow_charts"
+                )
+
                 visualization_result = run_visualization_agent(
                     df=df,
-                    output_dir="outputs/workflow_charts",
+                    output_dir=chart_dir,
                     question=question
                 )
 
@@ -347,5 +386,6 @@ def run_specialist_agents(state, runtime):
     return {
         **result,
         "executed_agents": executed,
+        "skipped_agents": skipped,
         "errors": errors
     }

@@ -16,20 +16,6 @@ import {
 import { getKpis } from "../services/api";
 
 
-const BUSINESS_ROLES = [
-  { key: "sales", label: "Sales / Revenue" },
-  { key: "profit", label: "Profit" },
-  { key: "cost", label: "Cost / Expenses" },
-  { key: "salary", label: "Salary" },
-  { key: "balance", label: "Account Balance" },
-  { key: "transaction_amount", label: "Transaction Amount" },
-  { key: "order_id", label: "Order ID" },
-  { key: "employee_id", label: "Employee ID" },
-  { key: "date", label: "Date" },
-  { key: "status", label: "Status" },
-];
-
-
 function formatNumber(value) {
 
   if (value === null || value === undefined) {

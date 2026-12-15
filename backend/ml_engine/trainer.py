@@ -5,6 +5,7 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 
@@ -17,7 +18,9 @@ from sklearn.linear_model import LinearRegression, LogisticRegression
 
 from sklearn.ensemble import (
     RandomForestRegressor,
-    RandomForestClassifier
+    RandomForestClassifier,
+    GradientBoostingRegressor,
+    GradientBoostingClassifier
 )
 
 from sklearn.metrics import (
@@ -50,6 +53,11 @@ REGRESSION_MODELS = {
         n_estimators=100,
         random_state=42,
         n_jobs=-1
+    ),
+
+    "gradient_boosting_regressor": GradientBoostingRegressor(
+        n_estimators=100,
+        random_state=42
     )
 }
 
@@ -64,6 +72,11 @@ CLASSIFICATION_MODELS = {
         n_estimators=100,
         random_state=42,
         n_jobs=-1
+    ),
+
+    "gradient_boosting_classifier": GradientBoostingClassifier(
+        n_estimators=100,
+        random_state=42
     )
 }
 
@@ -282,7 +295,7 @@ def train_prediction_model(
                 "Unsupported regression model."
             )
 
-        model = REGRESSION_MODELS[model_name]
+        model = clone(REGRESSION_MODELS[model_name])
 
     else:
 
@@ -291,7 +304,7 @@ def train_prediction_model(
                 "Unsupported classification model."
             )
 
-        model = CLASSIFICATION_MODELS[model_name]
+        model = clone(CLASSIFICATION_MODELS[model_name])
 
     # ------------------------------------
     # 10. Train-test split

@@ -164,6 +164,9 @@ export async function runAIAnalysis(
 
       date_column:
         analysisData.date_column || null,
+
+      conversation_history:
+        analysisData.conversation_history || [],
     },
 
     {
@@ -176,8 +179,112 @@ export async function runAIAnalysis(
 }
 
 
-// =====================================================
-// DEFAULT AXIOS CLIENT
-// =====================================================
+// Check FastAPI backend and PostgreSQL status for Topbar.jsx
+export async function getHealth() {
+  const response = await api.get("/api/health");
+  return response.data;
+}
+
+// Fetch live dataset counts, AI/ML totals, and recent activity for Dashboard.jsx
+export async function getDashboardStats() {
+  const response = await api.get("/api/dashboard/stats");
+  return response.data;
+}
+
+// Fetch filtered analysis history across datasets for AnalysisHistory.jsx
+export async function getAllHistory({
+  datasetId = "",
+  analysisType = "",
+  limit = 50,
+} = {}) {
+  const params = new URLSearchParams();
+  if (datasetId) params.set("dataset_id", datasetId);
+  if (analysisType) params.set("analysis_type", analysisType);
+  params.set("limit", String(limit));
+
+  const response = await api.get(`/api/history?${params.toString()}`);
+  return response.data.history;
+}
+
+// Delete a stored history record from PostgreSQL
+export async function deleteHistoryItem(historyId) {
+  const response = await api.delete(`/api/history/${historyId}`);
+  return response.data;
+}
+
+// Fetch column names, detected types, and sample values for dropdowns
+export async function getDatasetColumns(datasetId) {
+  const response = await api.get(`/api/datasets/${datasetId}/columns`);
+  return response.data;
+}
+
+// Fetch grouped chart points for InteractiveChart.jsx
+export async function getChartData(datasetId, payload) {
+  const response = await api.post(
+    `/api/datasets/${datasetId}/chart-data`,
+    payload
+  );
+  return response.data;
+}
+
+// Ask backend task_detector.py whether target column is regression or classification
+export async function suggestMlTask(datasetId, targetColumn) {
+  const response = await api.post(
+    `/api/datasets/${datasetId}/ml/suggest-task`,
+    { target_column: targetColumn }
+  );
+  return response.data;
+}
+
+// Train or compare ML models on backend Scikit-Learn pipeline
+export async function trainMlModel(datasetId, payload) {
+  const response = await api.post(
+    `/api/datasets/${datasetId}/ml/train`,
+    payload,
+    { timeout: 180000 }
+  );
+  return response.data;
+}
+
+// Run single-row real-time prediction using saved .joblib pipeline
+export async function predictMlRecord(datasetId, payload) {
+  const response = await api.post(
+    `/api/datasets/${datasetId}/ml/predict`,
+    payload
+  );
+  return response.data;
+}
+
+// Run time-series forecasting for selected date and metric columns
+export async function forecastMlMetric(datasetId, payload) {
+  const response = await api.post(
+    `/api/datasets/${datasetId}/ml/forecast`,
+    payload
+  );
+  return response.data;
+}
+
+// Run K-Means clustering on backend to segment records
+export async function segmentMlData(datasetId, payload) {
+  const response = await api.post(
+    `/api/datasets/${datasetId}/ml/segment`,
+    payload
+  );
+  return response.data;
+}
+
+// Run Isolation Forest anomaly detection on backend
+export async function detectMlAnomalies(datasetId, payload) {
+  const response = await api.post(
+    `/api/datasets/${datasetId}/ml/anomalies`,
+    payload
+  );
+  return response.data;
+}
+
+// Build direct download URL for CSV, Excel, or PDF reports
+export function getExportUrl(datasetId, format = "pdf") {
+  return `${api.defaults.baseURL}/api/datasets/${datasetId}/export/${format}`;
+}
 
 export default api;

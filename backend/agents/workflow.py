@@ -9,7 +9,9 @@ from backend.agents.state import (
 )
 
 from backend.agents.supervisor import (
-    supervisor_node
+    supervisor_node,
+    select_agents,
+    auto_detect_columns
 )
 
 from backend.agents.agent_runner import (
@@ -226,7 +228,8 @@ def run_business_workflow(
     date_column=None,
     enable_llm_agents=False,
     semantic_mapping=None,
-    database_enabled=False
+    database_enabled=False,
+    conversation_history=None
 ):
 
     if not isinstance(question, str) or not question.strip():
@@ -235,9 +238,20 @@ def run_business_workflow(
             "Question cannot be empty."
         )
 
+    # Smart column auto-detection when optional column inputs are omitted
+    if df is not None:
+        predicted_agents = select_agents(question)
+        auto_cols = auto_detect_columns(question, df, predicted_agents)
+        metric_column = metric_column or auto_cols.get("metric_column")
+        group_columns = group_columns or auto_cols.get("group_columns")
+        date_column = date_column or auto_cols.get("date_column")
+        target_column = target_column or auto_cols.get("target_column")
+
     initial_state = {
 
         "question": question,
+
+        "conversation_history": conversation_history or [],
 
         "dataset_id": dataset_id,
 
@@ -258,6 +272,8 @@ def run_business_workflow(
         "selected_agents": [],
 
         "executed_agents": [],
+
+        "skipped_agents": [],
 
         "errors": [],
 

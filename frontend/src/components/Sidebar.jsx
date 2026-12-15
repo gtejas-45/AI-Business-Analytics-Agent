@@ -1,7 +1,6 @@
 import { NavLink } from "react-router-dom";
 import { TrendingUp } from "lucide-react";
 import {
-  Activity,
   BarChart3,
   BrainCircuit,
   Clock3,

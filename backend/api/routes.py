@@ -2,21 +2,25 @@
 from pathlib import Path
 from io import BytesIO
 from uuid import uuid4
+import time
 
+import joblib
 import pandas as pd
 import numpy as np
 
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from fastapi import (
     APIRouter,
     UploadFile,
     File,
     HTTPException,
-    Depends
+    Depends,
+    Query
 )
 
 from pydantic import BaseModel, Field
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend.database.connection import get_db
@@ -24,11 +28,26 @@ from backend.database.models import Dataset, AnalysisHistory
 
 from backend.data_engine.profiling import profile_dataset
 from backend.data_engine.cleaning import clean_dataset
-from backend.data_engine.eda import run_eda
+from backend.data_engine.eda import run_eda, detect_column_types
 from backend.data_engine.kpi_engine import run_kpi_engine
+from backend.data_engine.report_generator import (
+    generate_csv_bytes,
+    generate_excel_bytes,
+    generate_pdf_bytes
+)
 
 from backend.database.sql_engine import execute_read_only_query
 from backend.agents.workflow import run_business_workflow
+from backend.agents.ml_prediction_agent import run_ml_prediction_agent
+from backend.ml_engine.task_detector import suggest_task_type
+from backend.ml_engine.explainability import explain_model
+from backend.ml_engine.anomaly_detection import detect_anomalies
+from backend.ml_engine.advanced_ml import (
+    compare_prediction_models,
+    predict_single_record,
+    forecast_metric,
+    segment_records
+)
 
 
 router = APIRouter(
@@ -81,6 +100,53 @@ class AIAnalysisRequest(BaseModel):
     group_columns: list[str] | None = None
 
     date_column: str | None = None
+
+    conversation_history: list[dict] = Field(
+        default_factory=list
+    )
+
+
+class MLSuggestRequest(BaseModel):
+    target_column: str
+
+
+class MLTrainRequest(BaseModel):
+    target_column: str
+    task_type: str | None = None
+    model_name: str | None = None
+    feature_columns: list[str] | None = None
+    test_size: float = 0.2
+    compare_all: bool = False
+
+
+class MLPredictRequest(BaseModel):
+    model_name: str
+    input_data: dict
+
+
+class MLForecastRequest(BaseModel):
+    date_column: str
+    metric_column: str
+    periods: int = 6
+    frequency: str = "MS"
+
+
+class MLSegmentRequest(BaseModel):
+    feature_columns: list[str] | None = None
+    n_clusters: int = 3
+
+
+class MLAnomalyRequest(BaseModel):
+    feature_columns: list[str] | None = None
+    contamination: float = 0.05
+
+
+class ChartDataRequest(BaseModel):
+    chart_type: str = "bar"
+    x_column: str
+    y_column: str | None = None
+    aggregation: str = "sum"
+    limit: int = 15
 
 def make_json_safe(value):
 
@@ -773,6 +839,8 @@ def analyze_dataset_with_ai(
 
         print("LLM enabled:", request.enable_llm_agents)
 
+        start_time = time.perf_counter()
+
         result = run_business_workflow(
 
             question=question,
@@ -801,15 +869,20 @@ def analyze_dataset_with_ai(
 
             semantic_mapping=request.semantic_mapping,
 
-            database_enabled=False
+            database_enabled=False,
+
+            conversation_history=request.conversation_history
 
         )
+
+        execution_time = round(time.perf_counter() - start_time, 2)
 
         # -------------------------------------------
         # STEP 5: PREPARE JSON-SAFE RESPONSE
         # -------------------------------------------
 
         safe_result = make_json_safe(result)
+        safe_result["execution_time_seconds"] = execution_time
 
         # -------------------------------------------
         # STEP 6: SAVE ANALYSIS HISTORY
@@ -833,6 +906,8 @@ def analyze_dataset_with_ai(
             "dataset_id": dataset_id,
 
             "dataset_name": dataset.filename,
+
+            "execution_time_seconds": execution_time,
 
             "dataset_overview": {
                 "rows": int(df.shape[0]),
@@ -920,3 +995,519 @@ def analyze_dataset_with_ai(
             status_code=500,
             detail=f"AI analysis failed: {str(error)}"
         )
+
+
+# Health check endpoint used by the React Topbar and deployment health monitors
+@router.get("/health")
+def health_check(db: Session = Depends(get_db)):
+    try:
+        # Run a lightweight query to confirm PostgreSQL is reachable
+        db.execute(text("SELECT 1"))
+        return {
+            "status": "ok",
+            "database": "connected",
+            "version": "1.0.0",
+        }
+    except Exception as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Database unavailable: {str(error)}",
+        )
+
+
+# Dashboard stats endpoint connecting PostgreSQL Dataset and AnalysisHistory tables to Dashboard.jsx
+@router.get("/dashboard/stats")
+def get_dashboard_stats(db: Session = Depends(get_db)):
+    # Count stored datasets and completed analysis runs
+    total_datasets = db.query(Dataset).count()
+    total_analyses = db.query(AnalysisHistory).count()
+    ai_insights_count = (
+        db.query(AnalysisHistory)
+        .filter(AnalysisHistory.analysis_type == "ai_analysis")
+        .count()
+    )
+    ml_predictions_count = (
+        db.query(AnalysisHistory)
+        .filter(
+            AnalysisHistory.analysis_type.in_(
+                ["ml_prediction", "ml_forecast", "ml_segmentation", "anomaly_detection"]
+            )
+        )
+        .count()
+    )
+
+    # Fetch the 8 most recent analyses joined with their dataset filenames
+    recent_rows = (
+        db.query(AnalysisHistory, Dataset.filename)
+        .join(Dataset, AnalysisHistory.dataset_id == Dataset.id)
+        .order_by(AnalysisHistory.created_at.desc())
+        .limit(8)
+        .all()
+    )
+
+    # Format a short readable summary for the Dashboard Recent Activity card
+    recent_activity = []
+    for item, filename in recent_rows:
+        res = item.result if isinstance(item.result, dict) else {}
+        summary = (
+            res.get("question")
+            or res.get("target_column")
+            or res.get("metric_column")
+            or f"{item.analysis_type.replace('_', ' ').title()} completed"
+        )
+        recent_activity.append(
+            {
+                "id": item.id,
+                "dataset_id": item.dataset_id,
+                "dataset_name": filename,
+                "analysis_type": item.analysis_type,
+                "summary": str(summary)[:120],
+                "created_at": item.created_at.isoformat(),
+            }
+        )
+
+    return {
+        "total_datasets": total_datasets,
+        "analyses_completed": total_analyses,
+        "ai_insights": ai_insights_count,
+        "ml_predictions": ml_predictions_count,
+        "recent_activity": recent_activity,
+    }
+
+
+# Global history endpoint consumed by AnalysisHistory.jsx with optional dataset and type filters
+@router.get("/history")
+def list_all_history(
+    dataset_id: str | None = Query(default=None),
+    analysis_type: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    # Join AnalysisHistory with Dataset so each card displays the dataset name
+    query = (
+        db.query(AnalysisHistory, Dataset.filename)
+        .join(Dataset, AnalysisHistory.dataset_id == Dataset.id)
+    )
+
+    if dataset_id:
+        query = query.filter(AnalysisHistory.dataset_id == dataset_id)
+    if analysis_type:
+        query = query.filter(AnalysisHistory.analysis_type == analysis_type)
+
+    rows = (
+        query.order_by(AnalysisHistory.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+
+    return {
+        "history": [
+            {
+                "id": item.id,
+                "dataset_id": item.dataset_id,
+                "dataset_name": filename,
+                "analysis_type": item.analysis_type,
+                "result": item.result,
+                "created_at": item.created_at.isoformat(),
+            }
+            for item, filename in rows
+        ]
+    }
+
+
+# Delete a single history record from PostgreSQL when requested from AnalysisHistory.jsx
+@router.delete("/history/{history_id}")
+def delete_history_item(history_id: int, db: Session = Depends(get_db)):
+    record = (
+        db.query(AnalysisHistory)
+        .filter(AnalysisHistory.id == history_id)
+        .first()
+    )
+    if record is None:
+        raise HTTPException(status_code=404, detail="History record not found.")
+    db.delete(record)
+    db.commit()
+    return {"message": "History record deleted.", "id": history_id}
+
+
+# Return column names, detected types, and sample values for AIAnalyst, Visualizations, and MLPredictions dropdowns
+@router.get("/datasets/{dataset_id}/columns")
+def get_dataset_columns(dataset_id: str, db: Session = Depends(get_db)):
+    # Load dataset file and detect numerical, categorical, and datetime columns via eda.py
+    dataset = get_dataset_record(dataset_id, db)
+    df = load_dataset_from_record(dataset, use_cleaned=True)
+    detected = detect_column_types(df)
+
+    # Collect up to 5 sample values per column so live ML prediction forms can pre-fill defaults
+    sample_values = {}
+    for col in df.columns:
+        samples = df[col].dropna().head(5).tolist()
+        sample_values[str(col)] = make_json_safe(samples)
+
+    return {
+        "dataset_id": dataset_id,
+        "rows": int(len(df)),
+        "columns": df.columns.tolist(),
+        "detected_columns": detected,
+        "sample_values": sample_values,
+    }
+
+
+# Aggregate dataset columns into JSON points for InteractiveChart.jsx on the Visualizations page
+@router.post("/datasets/{dataset_id}/chart-data")
+def get_interactive_chart_data(
+    dataset_id: str,
+    request: ChartDataRequest,
+    db: Session = Depends(get_db),
+):
+    # Read cleaned dataset if available and validate selected X/Y columns
+    dataset = get_dataset_record(dataset_id, db)
+    df = load_dataset_from_record(dataset, use_cleaned=True)
+
+    if request.x_column not in df.columns:
+        raise HTTPException(status_code=400, detail=f"Column '{request.x_column}' not found.")
+
+    if request.y_column and request.y_column not in df.columns:
+        raise HTTPException(status_code=400, detail=f"Column '{request.y_column}' not found.")
+
+    chart_type = request.chart_type.lower()
+    limit = max(5, min(request.limit, 100))
+
+    if chart_type == "scatter":
+        if not request.y_column:
+            raise HTTPException(status_code=400, detail="Y-axis column is required for scatter plots.")
+        subset = df[[request.x_column, request.y_column]].copy()
+        subset[request.x_column] = pd.to_numeric(subset[request.x_column], errors="coerce")
+        subset[request.y_column] = pd.to_numeric(subset[request.y_column], errors="coerce")
+        subset = subset.dropna().head(250)
+        points = [
+            {"x": float(r[request.x_column]), "y": float(r[request.y_column])}
+            for _, r in subset.iterrows()
+        ]
+        return {"chart_type": "scatter", "x_column": request.x_column, "y_column": request.y_column, "points": points}
+
+    if chart_type == "distribution":
+        series = pd.to_numeric(df[request.x_column], errors="coerce").dropna()
+        if series.empty:
+            counts = df[request.x_column].astype(str).value_counts().head(limit)
+            points = [{"label": str(k), "value": int(v)} for k, v in counts.items()]
+        else:
+            counts, edges = np.histogram(series, bins=min(12, max(5, int(np.sqrt(len(series))))))
+            points = [
+                {
+                    "label": f"{round(float(edges[i]), 1)}–{round(float(edges[i + 1]), 1)}",
+                    "value": int(counts[i]),
+                }
+                for i in range(len(counts))
+            ]
+        return {"chart_type": "distribution", "x_column": request.x_column, "points": points}
+
+    # Bar or Line grouped aggregation
+    agg = request.aggregation if request.aggregation in {"sum", "mean", "count"} else "sum"
+    if agg == "count" or not request.y_column:
+        grouped = df[request.x_column].astype(str).value_counts().head(limit)
+        points = [{"label": str(k), "value": int(v)} for k, v in grouped.items()]
+    else:
+        working = df[[request.x_column, request.y_column]].copy()
+        working[request.y_column] = pd.to_numeric(working[request.y_column], errors="coerce")
+        working = working.dropna(subset=[request.y_column])
+
+        if chart_type == "line":
+            parsed_dt = pd.to_datetime(working[request.x_column], errors="coerce")
+            if parsed_dt.notna().mean() >= 0.7:
+                working["_period"] = parsed_dt.dt.to_period("M").astype(str)
+                series = working.groupby("_period")[request.y_column].agg(agg).sort_index()
+                points = [{"label": str(k), "value": round(float(v), 2)} for k, v in series.items()]
+                return {
+                    "chart_type": chart_type,
+                    "x_column": request.x_column,
+                    "y_column": request.y_column,
+                    "aggregation": agg,
+                    "points": points,
+                }
+
+        series = (
+            working.groupby(working[request.x_column].astype(str))[request.y_column]
+            .agg(agg)
+            .sort_values(ascending=False)
+            .head(limit)
+        )
+        points = [{"label": str(k), "value": round(float(v), 2)} for k, v in series.items()]
+
+    return {
+        "chart_type": chart_type,
+        "x_column": request.x_column,
+        "y_column": request.y_column,
+        "aggregation": agg,
+        "points": points,
+    }
+
+
+# Suggest regression or classification using task_detector.py for MLPredictions.jsx
+@router.post("/datasets/{dataset_id}/ml/suggest-task")
+def suggest_ml_task(
+    dataset_id: str,
+    request: MLSuggestRequest,
+    db: Session = Depends(get_db),
+):
+    dataset = get_dataset_record(dataset_id, db)
+    df = load_dataset_from_record(dataset, use_cleaned=True)
+    try:
+        return make_json_safe(suggest_task_type(df, request.target_column))
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+
+# Train a single ML model or compare all 3 algorithms and save results to PostgreSQL history
+@router.post("/datasets/{dataset_id}/ml/train")
+def train_ml_model_endpoint(
+    dataset_id: str,
+    request: MLTrainRequest,
+    db: Session = Depends(get_db),
+):
+    # Load dataset record from DB and read cleaned CSV if available
+    dataset = get_dataset_record(dataset_id, db)
+    df = load_dataset_from_record(dataset, use_cleaned=True)
+
+    try:
+        # Detect default task type if user did not override it
+        task_suggestion = suggest_task_type(df, request.target_column)
+        task_type = request.task_type or task_suggestion["suggested_task_type"]
+
+        if request.compare_all:
+            # Compare all algorithms via advanced_ml.py then explain the best model
+            comp = compare_prediction_models(
+                df=df.copy(deep=True),
+                dataset_id=dataset_id,
+                target_column=request.target_column,
+                task_type=task_type,
+                feature_columns=request.feature_columns,
+                test_size=request.test_size,
+            )
+            best_name = comp["best_model_name"]
+            ml_result = run_ml_prediction_agent(
+                df=df.copy(deep=True),
+                dataset_id=dataset_id,
+                target_column=request.target_column,
+                task_type=task_type,
+                model_name=best_name,
+                feature_columns=request.feature_columns,
+                confirm_task=True,
+                test_size=request.test_size,
+                run_explainability=True,
+            )
+            ml_result["model_comparison"] = comp["comparison"]
+            ml_result["best_model_name"] = best_name
+        else:
+            # Train only the user-selected algorithm via ml_prediction_agent.py
+            ml_result = run_ml_prediction_agent(
+                df=df.copy(deep=True),
+                dataset_id=dataset_id,
+                target_column=request.target_column,
+                task_type=task_type,
+                model_name=request.model_name,
+                feature_columns=request.feature_columns,
+                confirm_task=True,
+                test_size=request.test_size,
+                run_explainability=True,
+            )
+
+        # Save ML metrics and feature importance in PostgreSQL analysis_history
+        safe_result = save_analysis_history(
+            db=db,
+            dataset_id=dataset_id,
+            analysis_type="ml_prediction",
+            result=ml_result,
+        )
+        return {"message": "Model training completed.", "dataset_id": dataset_id, "result": safe_result}
+    except Exception as error:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"ML training failed: {str(error)}")
+
+
+# Predict one new record in real time using the saved .joblib pipeline
+@router.post("/datasets/{dataset_id}/ml/predict")
+def predict_ml_record_endpoint(
+    dataset_id: str,
+    request: MLPredictRequest,
+    db: Session = Depends(get_db),
+):
+    get_dataset_record(dataset_id, db)
+    try:
+        prediction = predict_single_record(
+            dataset_id=dataset_id,
+            model_name=request.model_name,
+            input_data=request.input_data,
+        )
+        return make_json_safe(prediction)
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=f"Prediction failed: {str(error)}")
+
+
+# Forecast future metric values using advanced_ml.forecast_metric and save to history
+@router.post("/datasets/{dataset_id}/ml/forecast")
+def forecast_ml_endpoint(
+    dataset_id: str,
+    request: MLForecastRequest,
+    db: Session = Depends(get_db),
+):
+    dataset = get_dataset_record(dataset_id, db)
+    df = load_dataset_from_record(dataset, use_cleaned=True)
+    try:
+        forecast_res = forecast_metric(
+            df=df.copy(deep=True),
+            date_column=request.date_column,
+            metric_column=request.metric_column,
+            periods=request.periods,
+            frequency=request.frequency,
+        )
+        safe_result = save_analysis_history(
+            db=db,
+            dataset_id=dataset_id,
+            analysis_type="ml_forecast",
+            result=forecast_res,
+        )
+        return {"message": "Forecasting completed.", "dataset_id": dataset_id, "result": safe_result}
+    except Exception as error:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Forecasting failed: {str(error)}")
+
+
+# Segment dataset records using K-Means clustering and save summary to history
+@router.post("/datasets/{dataset_id}/ml/segment")
+def segment_ml_endpoint(
+    dataset_id: str,
+    request: MLSegmentRequest,
+    db: Session = Depends(get_db),
+):
+    dataset = get_dataset_record(dataset_id, db)
+    df = load_dataset_from_record(dataset, use_cleaned=True)
+    try:
+        seg_res = segment_records(
+            df=df.copy(deep=True),
+            feature_columns=request.feature_columns,
+            n_clusters=request.n_clusters,
+        )
+        safe_result = save_analysis_history(
+            db=db,
+            dataset_id=dataset_id,
+            analysis_type="ml_segmentation",
+            result=seg_res,
+        )
+        return {"message": "Segmentation completed.", "dataset_id": dataset_id, "result": safe_result}
+    except Exception as error:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Segmentation failed: {str(error)}")
+
+
+# Detect unusual rows using Isolation Forest from anomaly_detection.py and save top anomalies
+@router.post("/datasets/{dataset_id}/ml/anomalies")
+def anomalies_ml_endpoint(
+    dataset_id: str,
+    request: MLAnomalyRequest,
+    db: Session = Depends(get_db),
+):
+    dataset = get_dataset_record(dataset_id, db)
+    df = load_dataset_from_record(dataset, use_cleaned=True)
+    try:
+        report, results_df = detect_anomalies(
+            df=df.copy(deep=True),
+            feature_columns=request.feature_columns,
+            contamination=request.contamination,
+        )
+        flagged = results_df[results_df["is_anomaly"]].head(15)
+        anom_res = {
+            **report,
+            "top_anomalies": flagged.to_dict(orient="records"),
+        }
+        safe_result = save_analysis_history(
+            db=db,
+            dataset_id=dataset_id,
+            analysis_type="anomaly_detection",
+            result=anom_res,
+        )
+        return {"message": "Anomaly detection completed.", "dataset_id": dataset_id, "result": safe_result}
+    except Exception as error:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Anomaly detection failed: {str(error)}")
+
+
+# Helper to fetch the newest stored report of a given type from PostgreSQL for exports
+def _get_latest_history_result(db: Session, dataset_id: str, analysis_type: str):
+    row = (
+        db.query(AnalysisHistory)
+        .filter(
+            AnalysisHistory.dataset_id == dataset_id,
+            AnalysisHistory.analysis_type == analysis_type,
+        )
+        .order_by(AnalysisHistory.created_at.desc())
+        .first()
+    )
+    return row.result if row and isinstance(row.result, dict) else None
+
+
+# Export active dataset as downloadable CSV via report_generator.py
+@router.get("/datasets/{dataset_id}/export/csv")
+def export_dataset_csv(dataset_id: str, db: Session = Depends(get_db)):
+    dataset = get_dataset_record(dataset_id, db)
+    df = load_dataset_from_record(dataset, use_cleaned=True)
+    csv_bytes = generate_csv_bytes(df)
+    stem = Path(dataset.filename).stem
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{stem}_export.csv"'},
+    )
+
+
+# Export multi-sheet Excel business report combining dataset, profile, KPIs, and AI insights
+@router.get("/datasets/{dataset_id}/export/excel")
+def export_dataset_excel(dataset_id: str, db: Session = Depends(get_db)):
+    dataset = get_dataset_record(dataset_id, db)
+    df = load_dataset_from_record(dataset, use_cleaned=True)
+    profile_rep = _get_latest_history_result(db, dataset_id, "profile") or profile_dataset(df)
+    kpi_rep = _get_latest_history_result(db, dataset_id, "kpis")
+    latest_ai = _get_latest_history_result(db, dataset_id, "ai_analysis")
+
+    excel_bytes = generate_excel_bytes(
+        dataset_name=dataset.filename,
+        df=df,
+        profile_report=profile_rep,
+        kpi_report=kpi_rep,
+        latest_ai=latest_ai,
+    )
+    stem = Path(dataset.filename).stem
+    return Response(
+        content=excel_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{stem}_report.xlsx"'},
+    )
+
+
+# Export executive multi-page PDF report with overview, KPIs, AI insights, and EDA charts
+@router.get("/datasets/{dataset_id}/export/pdf")
+def export_dataset_pdf(dataset_id: str, db: Session = Depends(get_db)):
+    dataset = get_dataset_record(dataset_id, db)
+    df = load_dataset_from_record(dataset, use_cleaned=True)
+    profile_rep = _get_latest_history_result(db, dataset_id, "profile") or profile_dataset(df)
+    kpi_rep = _get_latest_history_result(db, dataset_id, "kpis")
+    latest_ai = _get_latest_history_result(db, dataset_id, "ai_analysis")
+    latest_eda = _get_latest_history_result(db, dataset_id, "eda")
+    chart_paths = (latest_eda or {}).get("generated_charts") or []
+
+    pdf_bytes = generate_pdf_bytes(
+        dataset_name=dataset.filename,
+        df=df,
+        profile_report=profile_rep,
+        kpi_report=kpi_rep,
+        latest_ai=latest_ai,
+        chart_paths=chart_paths,
+    )
+    stem = Path(dataset.filename).stem
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{stem}_executive_report.pdf"'},
+    )

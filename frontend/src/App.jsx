@@ -154,21 +154,30 @@ function AppContent() {
 
   // Function 3: Load saved datasets when application starts.
   useEffect(() => {
-
-    fetchDatasets();
-
+    let active = true;
+    async function init() {
+      await fetchDatasets();
+      if (!active) return;
+    }
+    init();
+    return () => {
+      active = false;
+    };
   }, [fetchDatasets]);
 
 
   // Function 4: Automatically fetch profile when selection changes.
   useEffect(() => {
-
-    if (selectedDatasetId) {
-      fetchSelectedProfile(selectedDatasetId);
-    } else {
-      setProfile(null);
+    if (!selectedDatasetId) return;
+    let active = true;
+    async function loadProfile() {
+      await fetchSelectedProfile(selectedDatasetId);
+      if (!active) return;
     }
-
+    loadProfile();
+    return () => {
+      active = false;
+    };
   }, [selectedDatasetId, fetchSelectedProfile]);
 
 
@@ -176,6 +185,9 @@ function AppContent() {
   function handleSelectDataset(datasetId) {
 
     setSelectedDatasetId(datasetId);
+    if (!datasetId) {
+      setProfile(null);
+    }
 
   }
 
@@ -261,6 +273,10 @@ function AppContent() {
   }
 
 
+  const activeDataset = datasets.find(
+    (d) => (d.dataset_id || d.id) === selectedDatasetId
+  );
+
   return (
 
     <div className="min-h-screen bg-slate-50">
@@ -269,7 +285,7 @@ function AppContent() {
 
       <div className="min-h-screen lg:ml-64">
 
-        <Topbar />
+        <Topbar selectedDatasetName={activeDataset?.name || ""} />
 
         <main className="mx-auto max-w-7xl p-5 sm:p-8">
 
@@ -277,16 +293,30 @@ function AppContent() {
 
           {error && (
 
-            <div className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
-              {error}
+            <div className="mb-5 flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => setError("")}
+                className="rounded-lg px-2 py-1 text-xs font-semibold hover:bg-red-100"
+              >
+                Dismiss
+              </button>
             </div>
 
           )}
 
           {message && (
 
-            <div className="mb-5 rounded-xl border border-green-200 bg-green-50 p-4 text-sm text-green-700">
-              {message}
+            <div className="mb-5 flex items-center justify-between gap-3 rounded-xl border border-green-200 bg-green-50 p-4 text-sm text-green-700">
+              <span>{message}</span>
+              <button
+                type="button"
+                onClick={() => setMessage("")}
+                className="rounded-lg px-2 py-1 text-xs font-semibold hover:bg-green-100"
+              >
+                Dismiss
+              </button>
             </div>
 
           )}
@@ -294,7 +324,7 @@ function AppContent() {
           {uploading && (
 
             <div className="mb-5 rounded-xl border border-indigo-200 bg-indigo-50 p-4 text-sm text-indigo-700">
-              Uploading dataset...
+              Uploading dataset and validating schema...
             </div>
 
           )}
@@ -307,6 +337,7 @@ function AppContent() {
               element={
                 <Dashboard
                   datasets={datasets}
+                  datasetsLoading={loading}
                   onUploadClick={openFilePicker}
                 />
               }
@@ -331,37 +362,57 @@ function AppContent() {
             />
 
             <Route
-  path="/kpis"
-  element={<KPIDashboard datasets={datasets} />}
-/>
+              path="/kpis"
+              element={
+                <KPIDashboard
+                  datasets={datasets}
+                  selectedDatasetId={selectedDatasetId}
+                />
+              }
+            />
 
 
-           <Route
-  path="/ai-analyst"
-  element={<AIAnalyst datasets={datasets} />}
-/>
+            <Route
+              path="/ai-analyst"
+              element={
+                <AIAnalyst
+                  datasets={datasets}
+                  selectedDatasetId={selectedDatasetId}
+                />
+              }
+            />
 
 
-           <Route
-  path="/visualizations"
-  element={
-    <Visualizations
-      datasets={datasets}
-      selectedDatasetId={selectedDatasetId}
-    />
-  }
-/>
+            <Route
+              path="/visualizations"
+              element={
+                <Visualizations
+                  datasets={datasets}
+                  selectedDatasetId={selectedDatasetId}
+                />
+              }
+            />
 
 
             <Route
               path="/ml-predictions"
-              element={<MLPredictions />}
+              element={
+                <MLPredictions
+                  datasets={datasets}
+                  selectedDatasetId={selectedDatasetId}
+                />
+              }
             />
 
 
             <Route
               path="/history"
-              element={<AnalysisHistory />}
+              element={
+                <AnalysisHistory
+                  datasets={datasets}
+                  selectedDatasetId={selectedDatasetId}
+                />
+              }
             />
 
 
