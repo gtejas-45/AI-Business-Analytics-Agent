@@ -103,6 +103,11 @@ def select_agents(question):
     ):
         selected.append("data_analyst")
 
+    # Fallback: ensure any unknown-dataset or natural-language question routes to data_analyst
+    # so the user always receives a direct, dataset-grounded answer instead of an empty failure.
+    if not selected:
+        selected.append("data_analyst")
+
     # Remove duplicates while preserving order.
     selected = list(dict.fromkeys(selected))
 

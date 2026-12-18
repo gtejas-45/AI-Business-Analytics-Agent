@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="if-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5" />
+      <stop offset="55%" stop-color="#6366F1" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+    <linearGradient id="if-accent" x1="18" y1="44" x2="50" y2="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#34D399" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#if-bg)" />
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1.5" />
+  <rect x="14" y="34" width="7" height="15" rx="3.5" fill="#FFFFFF" fill-opacity="0.88" />
+  <rect x="25" y="25" width="7" height="24" rx="3.5" fill="#FFFFFF" fill-opacity="0.95" />
+  <rect x="36" y="17" width="7" height="32" rx="3.5" fill="url(#if-accent)" />
+  <path d="M49 11L50.8 15.2L55 17L50.8 18.8L49 23L47.2 18.8L43 17L47.2 15.2L49 11Z" fill="#FDE047" />
+  <path d="M16 28.5C22.5 23 29 20 40 15" stroke="#38BDF8" stroke-width="2.4" stroke-linecap="round" stroke-opacity="0.9" />
+  <circle cx="16" cy="28.5" r="2.6" fill="#FFFFFF" />
+  <circle cx="28.5" cy="21.5" r="2.6" fill="#38BDF8" />
+</svg>

@@ -283,6 +283,84 @@ def get_missing_value_report(df):
     })
 
 
+def filter_and_aggregate(
+    df,
+    filter_column: str,
+    filter_value: str,
+    metric_column: str | None = None,
+    aggregation: str = "mean",
+):
+    """Filter rows where filter_column matches filter_value and calculate an aggregation."""
+    validate_dataframe(df)
+
+    if filter_column not in df.columns:
+        return convert_to_json({
+            "error": f"Filter column '{filter_column}' not found.",
+            "available_columns": [str(c) for c in df.columns],
+        })
+
+    # Case-insensitive exact match first, falling back to substring match
+    series_str = df[filter_column].astype(str).str.strip()
+    mask = series_str.str.lower() == str(filter_value).strip().lower()
+    if not mask.any():
+        mask = series_str.str.lower().str.contains(str(filter_value).strip().lower(), na=False)
+
+    filtered = df[mask]
+    if filtered.empty:
+        return convert_to_json({
+            "matched_rows": 0,
+            "message": f"No rows matched {filter_column} = '{filter_value}'.",
+        })
+
+    if not metric_column or aggregation == "count":
+        return convert_to_json({
+            "filter": f"{filter_column} == {filter_value}",
+            "matched_rows": int(len(filtered)),
+            "count": int(len(filtered)),
+        })
+
+    if metric_column not in df.columns:
+        return convert_to_json({"error": f"Metric column '{metric_column}' not found."})
+
+    numeric_series = pd.to_numeric(filtered[metric_column], errors="coerce").dropna()
+    if numeric_series.empty:
+        return convert_to_json({"error": f"No numeric values in '{metric_column}' for matched rows."})
+
+    agg_map = {
+        "sum": float(numeric_series.sum()),
+        "mean": float(numeric_series.mean()),
+        "median": float(numeric_series.median()),
+        "min": float(numeric_series.min()),
+        "max": float(numeric_series.max()),
+        "count": int(numeric_series.count()),
+    }
+    if aggregation not in agg_map:
+        return convert_to_json({"error": f"Unsupported aggregation '{aggregation}'."})
+
+    return convert_to_json({
+        "filter": f"{filter_column} == {filter_value}",
+        "metric_column": metric_column,
+        "aggregation": aggregation,
+        "matched_rows": int(len(filtered)),
+        "value": round(agg_map[aggregation], 4),
+    })
+
+
+def get_value_counts(df, column_name: str, top_n: int = 10):
+    """Return the most frequent values and counts for a column."""
+    validate_dataframe(df)
+    if column_name not in df.columns:
+        return convert_to_json({
+            "error": f"Column '{column_name}' not found.",
+            "available_columns": [str(c) for c in df.columns],
+        })
+    counts = df[column_name].dropna().astype(str).value_counts().head(max(1, min(top_n, 25)))
+    return convert_to_json({
+        "column": column_name,
+        "unique_values": int(df[column_name].nunique()),
+        "top_values": [{"value": str(k), "count": int(v)} for k, v in counts.items()],
+    })
+
 
 def create_business_tools(df):
     """Create typed tools bound to the supplied dataset."""
@@ -319,6 +397,19 @@ def create_business_tools(df):
 
     def missing_value_report():
         return get_missing_value_report(df)
+
+    def filter_aggregate(
+        filter_column: str,
+        filter_value: str,
+        metric_column: str = "",
+        aggregation: str = "mean",
+    ):
+        return filter_and_aggregate(
+            df, filter_column, filter_value, metric_column or None, aggregation
+        )
+
+    def value_counts(column_name: str, top_n: int = 10):
+        return get_value_counts(df, column_name, top_n)
 
     tools = [
         StructuredTool.from_function(
@@ -363,7 +454,22 @@ def create_business_tools(df):
             description=(
                 "Report missing values and percentages for every column."
             )
-        )
+        ),
+        StructuredTool.from_function(
+            func=filter_aggregate,
+            name="filter_and_aggregate",
+            description=(
+                "Filter dataset rows where filter_column equals filter_value and calculate "
+                "sum, mean, median, min, max, or count on metric_column."
+            ),
+        ),
+        StructuredTool.from_function(
+            func=value_counts,
+            name="get_value_counts",
+            description=(
+                "Get frequency counts of the most common values in a column."
+            ),
+        ),
     ]
 
     return tools

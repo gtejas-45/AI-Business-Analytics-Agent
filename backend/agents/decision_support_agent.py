@@ -249,19 +249,15 @@ Prepare:
 - Further investigation required
 """
 
-        try:
+        from backend.agents.llm_client import invoke_llm_safe
 
-            from backend.agents.llm_client import llm
-
-            response = llm.invoke(prompt)
-
-            llm_explanation = response.content
-
-        except Exception as error:
-
-            llm_explanation = (
-                "LLM decision explanation unavailable: "
-                + str(error)
+        ok, content, meta = invoke_llm_safe(prompt, expect_json=False)
+        if ok and content:
+            llm_explanation = content
+        else:
+            llm_explanation = meta.get(
+                "reason",
+                "LLM decision explanation unavailable — showing structured rule-based recommendations.",
             )
 
     # -------------------------------------------------

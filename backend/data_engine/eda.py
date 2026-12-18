@@ -185,37 +185,42 @@ def generate_univariate_charts(
         )
 
         # Histogram
-        plt.figure(figsize=(8, 5))
+        fig, ax = plt.subplots(figsize=(8, 5), facecolor="white")
+        ax.set_facecolor("white")
 
         sns.histplot(
             series,
-            kde=True
+            kde=True,
+            ax=ax,
         )
 
-        plt.title(f"Distribution of {column}")
-        plt.xlabel(column)
-        plt.ylabel("Frequency")
+        ax.set_title(f"Distribution of {column}", fontweight="bold", pad=10)
+        ax.set_xlabel(column)
+        ax.set_ylabel("Frequency")
+        ax.grid(axis="y", alpha=0.25)
         plt.tight_layout()
 
         path = output_dir / f"{safe_name}_histogram.png"
 
-        plt.savefig(path, dpi=120)
+        plt.savefig(path, dpi=160, facecolor="white")
         plt.close()
 
         chart_paths.append(str(path))
 
         # Boxplot
-        plt.figure(figsize=(8, 4))
+        fig, ax = plt.subplots(figsize=(8, 4), facecolor="white")
+        ax.set_facecolor("white")
 
-        sns.boxplot(x=series)
+        sns.boxplot(x=series, ax=ax)
 
-        plt.title(f"Boxplot of {column}")
-        plt.xlabel(column)
+        ax.set_title(f"Boxplot of {column}", fontweight="bold", pad=10)
+        ax.set_xlabel(column)
+        ax.grid(axis="x", alpha=0.25)
         plt.tight_layout()
 
         path = output_dir / f"{safe_name}_boxplot.png"
 
-        plt.savefig(path, dpi=120)
+        plt.savefig(path, dpi=160, facecolor="white")
         plt.close()
 
         chart_paths.append(str(path))
@@ -234,22 +239,25 @@ def generate_univariate_charts(
             str(column)
         )
 
-        plt.figure(figsize=(9, 5))
+        fig, ax = plt.subplots(figsize=(9, 5), facecolor="white")
+        ax.set_facecolor("white")
 
         sns.barplot(
             x=counts.index.astype(str),
-            y=counts.values
+            y=counts.values,
+            ax=ax,
         )
 
-        plt.title(f"Top Categories in {column}")
-        plt.xlabel(column)
-        plt.ylabel("Frequency")
+        ax.set_title(f"Top Categories in {column}", fontweight="bold", pad=10)
+        ax.set_xlabel(column)
+        ax.set_ylabel("Frequency")
+        ax.grid(axis="y", alpha=0.25)
         plt.xticks(rotation=45, ha="right")
         plt.tight_layout()
 
         path = output_dir / f"{safe_name}_frequency.png"
 
-        plt.savefig(path, dpi=120)
+        plt.savefig(path, dpi=160, facecolor="white")
         plt.close()
 
         chart_paths.append(str(path))
@@ -289,22 +297,25 @@ def generate_bivariate_charts(
         if plot_df.empty:
             continue
 
-        plt.figure(figsize=(8, 5))
+        fig, ax = plt.subplots(figsize=(8, 5), facecolor="white")
+        ax.set_facecolor("white")
 
         sns.scatterplot(
             data=plot_df,
             x=x_column,
-            y=y_column
+            y=y_column,
+            ax=ax,
         )
 
-        plt.title(f"{x_column} vs {y_column}")
+        ax.set_title(f"{x_column} vs {y_column}", fontweight="bold", pad=10)
+        ax.grid(alpha=0.25)
         plt.tight_layout()
 
         path = output_dir / (
             f"scatter_{x_column}_{y_column}.png"
         )
 
-        plt.savefig(path, dpi=120)
+        plt.savefig(path, dpi=160, facecolor="white")
         plt.close()
 
         chart_paths.append(str(path))
@@ -340,17 +351,22 @@ def generate_bivariate_charts(
             if plot_df.empty:
                 continue
 
-            plt.figure(figsize=(9, 5))
+            fig, ax = plt.subplots(figsize=(9, 5), facecolor="white")
+            ax.set_facecolor("white")
 
             sns.boxplot(
                 data=plot_df,
                 x=category_column,
-                y=numerical_column
+                y=numerical_column,
+                ax=ax,
             )
 
-            plt.title(
-                f"{numerical_column} by {category_column}"
+            ax.set_title(
+                f"{numerical_column} by {category_column}",
+                fontweight="bold",
+                pad=10,
             )
+            ax.grid(axis="y", alpha=0.25)
 
             plt.xticks(rotation=45, ha="right")
             plt.tight_layout()
@@ -371,7 +387,7 @@ def generate_bivariate_charts(
                 f"box_{safe_category}_{safe_numeric}.png"
             )
 
-            plt.savefig(path, dpi=120)
+            plt.savefig(path, dpi=160, facecolor="white")
             plt.close()
 
             chart_paths.append(str(path))
@@ -395,22 +411,24 @@ def generate_correlation_analysis(
         numerical_columns
     ].corr()
 
-    plt.figure(figsize=(10, 7))
+    fig, ax = plt.subplots(figsize=(10, 7), facecolor="white")
+    ax.set_facecolor("white")
 
     sns.heatmap(
         correlation,
         annot=True,
         cmap="coolwarm",
         fmt=".2f",
-        linewidths=0.5
+        linewidths=0.5,
+        ax=ax,
     )
 
-    plt.title("Correlation Heatmap")
+    ax.set_title("Correlation Heatmap", fontweight="bold", pad=12)
     plt.tight_layout()
 
     path = output_dir / "correlation_heatmap.png"
 
-    plt.savefig(path, dpi=120)
+    plt.savefig(path, dpi=160, facecolor="white")
     plt.close()
 
     return correlation.round(2).to_dict(), str(path)
@@ -469,26 +487,31 @@ def generate_time_series_chart(
     if monthly_data.empty:
         return chart_paths
 
-    plt.figure(figsize=(10, 5))
+    fig, ax = plt.subplots(figsize=(10, 5), facecolor="white")
+    ax.set_facecolor("white")
 
     sns.lineplot(
         x=monthly_data.index,
         y=monthly_data.values,
-        marker="o"
+        marker="o",
+        ax=ax,
     )
 
-    plt.title(
-        f"Monthly Average {numeric_column}"
+    ax.set_title(
+        f"Monthly Average {numeric_column}",
+        fontweight="bold",
+        pad=10,
     )
 
-    plt.xlabel("Month")
-    plt.ylabel(f"Average {numeric_column}")
+    ax.set_xlabel("Month")
+    ax.set_ylabel(f"Average {numeric_column}")
+    ax.grid(alpha=0.25)
     plt.xticks(rotation=45)
     plt.tight_layout()
 
     path = output_dir / "monthly_trend.png"
 
-    plt.savefig(path, dpi=120)
+    plt.savefig(path, dpi=160, facecolor="white")
     plt.close()
 
     chart_paths.append(str(path))

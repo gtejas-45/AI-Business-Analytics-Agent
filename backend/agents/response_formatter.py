@@ -1,5 +1,9 @@
 
 def format_business_response(state):
+    """
+    Assemble all specialist agent outputs into a clear, direct-answer-first response.
+    Prioritizes the direct dataset-grounded answer so the chatbot displays it immediately.
+    """
 
     question = state.get("question", "")
 
@@ -9,8 +13,33 @@ def format_business_response(state):
 
     sections = []
 
-    sections.append("# AI Business Analyst Report")
-    sections.append("")
+    # ---------------------------------------------
+    # 0. Direct Answer First (Dataset-Grounded Q&A)
+    # ---------------------------------------------
+    tool_result = state.get("tool_calling_result")
+    analyst = state.get("data_analyst_result")
+    sql_result = state.get("sql_result")
+
+    direct_answer_text = None
+    if isinstance(tool_result, dict) and tool_result.get("answer"):
+        direct_answer_text = str(tool_result["answer"])
+    elif isinstance(analyst, dict):
+        llm_note = (analyst.get("gemini_analysis") or {}).get("answer") or analyst.get("llm_answer")
+        if llm_note:
+            direct_answer_text = str(llm_note)
+    elif isinstance(sql_result, dict) and sql_result.get("answer"):
+        direct_answer_text = str(sql_result["answer"])
+
+    if direct_answer_text:
+        sections.append("## Direct Answer")
+        sections.append("")
+        sections.append(direct_answer_text)
+        if isinstance(tool_result, dict) and tool_result.get("fallback_reason"):
+            sections.append("")
+            sections.append(f"> *Note: {tool_result['fallback_reason']}*")
+        sections.append("")
+
+    sections.append("---")
     sections.append(f"**Question:** {question}")
     sections.append("")
 
@@ -31,8 +60,6 @@ def format_business_response(state):
     # ---------------------------------------------
     # Data Analyst
     # ---------------------------------------------
-
-    analyst = state.get("data_analyst_result")
 
     if analyst:
 
@@ -70,12 +97,10 @@ def format_business_response(state):
         sections.append("")
 
     # ---------------------------------------------
-    # Tool Calling
+    # Tool Calling (skip duplicate if already displayed at top)
     # ---------------------------------------------
 
-    tool_result = state.get("tool_calling_result")
-
-    if tool_result:
+    if tool_result and not direct_answer_text:
 
         sections.append("## 3. Tool Calling Results")
         sections.append("")
@@ -90,10 +115,8 @@ def format_business_response(state):
         sections.append("")
 
     # ---------------------------------------------
-    # SQL
+    # SQL Agent
     # ---------------------------------------------
-
-    sql_result = state.get("sql_result")
 
     if sql_result:
 

@@ -5,6 +5,10 @@ from backend.agents.data_analyst_agent import (
     run_data_analyst_agent
 )
 
+from backend.agents.dataset_qa import (
+    answer_question_from_dataset
+)
+
 from backend.agents.tool_calling import (
     ask_with_tools
 )
@@ -134,7 +138,7 @@ def run_specialist_agents(state, runtime):
                 })
 
     # ------------------------------------------------
-    # 2. TOOL CALLING AGENT
+    # 2. TOOL CALLING / DIRECT DATASET Q&A
     # ------------------------------------------------
 
     if "tool_calling" in selected:
@@ -148,11 +152,27 @@ def run_specialist_agents(state, runtime):
 
         elif not enable_llm:
 
-            print("Tool Calling Agent skipped: LLM disabled.")
-            skipped.append({
-                "agent": "tool_calling",
-                "reason": "Enable LLM-powered agents to run tool calling."
-            })
+            # Deterministic dataset Q&A engine answers directly without LLM
+            try:
+                qa_res = answer_question_from_dataset(
+                    question=question,
+                    df=df,
+                    metric_column=state.get("metric_column"),
+                )
+                result["tool_calling_result"] = {
+                    "question": question,
+                    "answer": qa_res["direct_answer"],
+                    "in_scope": qa_res["in_scope"],
+                    "evidence": qa_res.get("evidence", {}),
+                    "mode": "default_rules",
+                    "status": "success",
+                }
+                executed.append("tool_calling")
+            except Exception as error:
+                skipped.append({
+                    "agent": "tool_calling",
+                    "reason": f"Direct Q&A fallback error: {error}"
+                })
 
         else:
 
@@ -175,6 +195,25 @@ def run_specialist_agents(state, runtime):
                     "agent": "tool_calling",
                     "error": str(error)
                 })
+    elif df is not None and "data_analyst" in selected:
+        # Always attach a concise direct dataset answer when Data Analyst runs
+        # without Tool Calling so the chatbot gives a clear, immediate response.
+        try:
+            qa_res = answer_question_from_dataset(
+                question=question,
+                df=df,
+                metric_column=state.get("metric_column"),
+            )
+            result["tool_calling_result"] = {
+                "question": question,
+                "answer": qa_res["direct_answer"],
+                "in_scope": qa_res["in_scope"],
+                "evidence": qa_res.get("evidence", {}),
+                "mode": "default_rules",
+                "status": "success",
+            }
+        except Exception:
+            pass
 
     # ------------------------------------------------
     # 3. SQL AGENT

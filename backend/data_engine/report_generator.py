@@ -173,15 +173,21 @@ def generate_pdf_bytes(
         y -= 0.03
 
         business_kpis = (kpi_report or {}).get("business_kpis", {})
+        formatted_kpis = (kpi_report or {}).get("formatted_kpis", [])
         general_kpis = (kpi_report or {}).get("general_kpis", {})
+        num_metrics = general_kpis.get("numerical_metrics", general_kpis) if isinstance(general_kpis, dict) else {}
 
         kpi_rows = []
-        for k, v in business_kpis.items():
-            if not isinstance(v, (dict, list)):
-                kpi_rows.append((k.replace("_", " ").title(), f"{v:,.2f}" if isinstance(v, (int, float)) else str(v)))
+        if formatted_kpis:
+            for item in formatted_kpis[:10]:
+                kpi_rows.append((item.get("label", item.get("key", "")), str(item.get("formatted_value", ""))))
+        else:
+            for k, v in business_kpis.items():
+                if not isinstance(v, (dict, list)):
+                    kpi_rows.append((k.replace("_", " ").title(), f"{v:,.2f}" if isinstance(v, (int, float)) else str(v)))
 
-        if not kpi_rows and general_kpis:
-            for col_name, stats in list(general_kpis.items())[:6]:
+        if not kpi_rows and num_metrics:
+            for col_name, stats in list(num_metrics.items())[:6]:
                 if isinstance(stats, dict) and "sum" in stats:
                     kpi_rows.append((f"{col_name} (Total / Avg)", f"{stats.get('sum', 0):,.2f} / {stats.get('mean', 0):,.2f}"))
 
